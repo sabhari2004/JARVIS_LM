@@ -4,5 +4,4 @@ __pycache__/
 *.onnx.json
 .archify/
 .freebuff/
-venv/
-__pycache__/
+.jarvis/

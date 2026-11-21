@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>JARVIS Multi-Persona Desktop System</title>
+    <!-- Core & Persona Theme Stylesheets -->
+    <link rel="stylesheet" href="css/common.css">
+    <link rel="stylesheet" href="css/jarvis-theme.css">
+    <link rel="stylesheet" href="css/friday-theme.css">
+    <link rel="stylesheet" href="css/karen-theme.css">
+    <link rel="stylesheet" href="css/edith-theme.css">
+</head>
+<body>
+    <div id="viewport">
+        <!-- ===================================================================
+             1. JARVIS — CINEMATIC COMMAND CENTRE
+             =================================================================== -->
+        <section id="view-jarvis" class="persona-view active" role="region" aria-label="JARVIS Command Center">
+            <!-- Top Holographic Telemetry Header -->
+            <header class="jarvis-header">
+                <div class="hud-title-wrap">
+                    <span class="hud-title">J.A.R.V.I.S.</span>
+                    <span class="hud-badge">MARK VII CORE</span>
+                </div>
+                <div class="persona-selector-bar">
+                    <button class="persona-pill-btn active" data-persona-target="jarvis">JARVIS</button>
+                    <button class="persona-pill-btn" data-persona-target="friday">FRIDAY</button>
+                    <button class="persona-pill-btn" data-persona-target="karen">KAREN</button>
+                    <button class="persona-pill-btn" data-persona-target="edith">EDITH</button>
+                    <button class="btn-core btn-open-voice-settings" title="Voice Configuration" aria-label="Open voice settings">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+                        VOICE
+                    </button>
+                </div>
+            </header>
+
+            <!-- Symmetrical Main Stage -->
+            <main class="jarvis-main">
+                <!-- Left: Telemetry Panel -->
+                <aside class="jarvis-panel" aria-label="System Telemetry">
+                    <div class="panel-header">
+                        <span>SYSTEM TELEMETRY</span>
+                        <span>LIVE</span>
+                    </div>
+                    <div class="meter-row">
+                        <div class="meter-label">
+                            <span>CPU LOAD</span>
+                            <span id="jarvis-cpu-val">0%</span>
+                        </div>
+                        <div class="meter-bar">
+                            <div id="jarvis-cpu-fill" class="meter-fill" style="width: 15%;"></div>
+                        </div>
+                    </div>
+                    <div class="meter-row">
+                        <div class="meter-label">
+                            <span>MEMORY UTILIZATION</span>
+                            <span id="jarvis-ram-val">0%</span>
+                        </div>
+                        <div class="meter-bar">
+                            <div id="jarvis-ram-fill" class="meter-fill" style="width: 35%;"></div>
+                        </div>
+                    </div>
+                    <div class="meter-row">
+                        <div class="meter-label">
+                            <span>NEURAL BACKEND</span>
+                            <span>OLLAMA LOCAL</span>
+                        </div>
+                    </div>
+                    <div class="meter-row">
+                        <div class="meter-label">
+                            <span>SPEECH SYNTHESIS</span>
+                            <span>PIPER TTS</span>
+                        </div>
+                    </div>
+                </aside>
+
+                <!-- Center: Arc Reactor & Response -->
+                <div class="jarvis-center-stage">
+                    <div class="arc-reactor-wrap">
+                        <canvas id="jarvis-canvas"></canvas>
+                    </div>
+                    <div class="status-callout">SYSTEM OPERATIONAL</div>
+                    <div class="jarvis-feed" role="log" aria-live="polite">
+                        <strong>JARVIS:</strong> Systems online, sir. Standing by for your instructions.
+                    </div>
+                </div>
+
+                <!-- Right: Diagnostics Log -->
+                <aside class="jarvis-panel" aria-label="Diagnostics Log">
+                    <div class="panel-header">
+                        <span>MISSION LOG</span>
+                        <span>STREAM</span>
+                    </div>
+                    <div class="jarvis-history-list">
+                        <div class="history-item">Core protocols initialized.</div>
+                        <div class="history-item">Audio subsystem linked to Piper Lessac.</div>
+                        <div class="history-item">Autonomous security checks passed.</div>
+                    </div>
+                </aside>
+            </main>
+
+            <!-- Bottom Command Dock -->
+            <footer class="jarvis-dock">
+                <button class="mic-btn btn-mic-toggle" title="Toggle Microphone" aria-label="Toggle microphone">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>
+                </button>
+                <input id="jarvis-cmd-input" class="hud-input" type="text" placeholder="Enter directive or speak command..." autocomplete="off">
+                <button id="btn-jarvis-send" class="hud-btn-action">TRANSMIT</button>
+            </footer>
+        </section>
+
+        <!-- ===================================================================
+             2. FRIDAY — MODERN TACTICAL INTELLIGENCE
+             =================================================================== -->
+        <section id="view-friday" class="persona-view" role="region" aria-label="FRIDAY Tactical Intelligence">
+            <header class="friday-header">
+                <div class="friday-branding">
+                    <span class="friday-title">F.R.I.D.A.Y.</span>
+                    <span class="friday-subtitle">Tactical Response Interface</span>
+                </div>
+                <div class="persona-selector-bar">
+                    <button class="persona-pill-btn" data-persona-target="jarvis">JARVIS</button>
+                    <button class="persona-pill-btn active" data-persona-target="friday">FRIDAY</button>
+                    <button class="persona-pill-btn" data-persona-target="karen">KAREN</button>
+                    <button class="persona-pill-btn" data-persona-target="edith">EDITH</button>
+                    <button class="btn-core btn-open-voice-settings" title="Voice Configuration" aria-label="Open voice settings">VOICE</button>
+                </div>
+            </header>
+
+            <main class="friday-grid">
+                <!-- Left: 3D-like Energy Orb & Quick Actions -->
+                <div class="orb-column">
+                    <div class="orb-container">
+                        <canvas id="friday-canvas"></canvas>
+                    </div>
+                    <div class="orb-status-chip">TACTICAL SYSTEM READY</div>
+                    <div class="action-tiles-wrap">
+                        <button class="action-tile-btn" data-cmd="open terminal">
+                            <strong>Terminal</strong>
+                            <span>Launch CLI</span>
+                        </button>
+                        <button class="action-tile-btn" data-cmd="system health check">
+                            <strong>Diagnostics</strong>
+                            <span>Full Scan</span>
+                        </button>
+                        <button class="action-tile-btn" data-cmd="open firefox">
+                            <strong>Browser</strong>
+                            <span>Web Search</span>
+                        </button>
+                        <button class="action-tile-btn" data-cmd="clear memory cache">
+                            <strong>Optimize</strong>
+                            <span>Flush Cache</span>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Right: Response & Timeline Stream -->
+                <div class="timeline-column">
+                    <div class="friday-response-card" role="log" aria-live="polite">
+                        Boss, tactical systems are primed. What are we tackling next?
+                    </div>
+                    <div class="timeline-panel">
+                        <div class="timeline-title">ACTIVITY STREAM</div>
+                        <div class="timeline-stream">
+                            <div class="timeline-item">
+                                <span class="timeline-time">SYS</span>
+                                <span class="timeline-msg">Tactical response node active.</span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </main>
+
+            <footer class="friday-dock">
+                <button class="friday-mic-btn btn-mic-toggle" title="Toggle Microphone" aria-label="Toggle microphone">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>
+                </button>
+                <input id="friday-cmd-input" class="dock-input" type="text" placeholder="Give FRIDAY a tactical command..." autocomplete="off">
+                <button id="btn-friday-send" class="dock-btn">EXECUTE</button>
+            </footer>
+        </section>
+
+        <!-- ===================================================================
+             3. KAREN — FRIENDLY COMPANION
+             =================================================================== -->
+        <section id="view-karen" class="persona-view" role="region" aria-label="KAREN Companion Interface">
+            <header class="karen-header">
+                <div class="karen-greeting">
+                    <span class="karen-title">KAREN</span>
+                    <span class="karen-mood">Companion Mode</span>
+                </div>
+                <div class="persona-selector-bar">
+                    <button class="persona-pill-btn" data-persona-target="jarvis">JARVIS</button>
+                    <button class="persona-pill-btn" data-persona-target="friday">FRIDAY</button>
+                    <button class="persona-pill-btn active" data-persona-target="karen">KAREN</button>
+                    <button class="persona-pill-btn" data-persona-target="edith">EDITH</button>
+                    <button class="btn-core btn-open-voice-settings" title="Voice Configuration" aria-label="Open voice settings">VOICE</button>
+                </div>
+            </header>
+
+            <main class="karen-grid">
+                <!-- Chat Area with Expressive Avatar -->
+                <div class="karen-chat-area">
+                    <div class="avatar-card">
+                        <div id="karen-avatar-wrap"></div>
+                        <div class="avatar-details">
+                            <span class="avatar-name">Karen</span>
+                            <span class="avatar-status-text">Happy to help you! What's on your mind?</span>
+                        </div>
+                    </div>
+                    <div class="karen-stream" role="log" aria-live="polite">
+                        <div class="karen-bubble assistant">
+                            Hi there! I'm Karen. Ready to help with your coding, research, or daily tasks whenever you are!
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Right: Study & Notes Panel -->
+                <aside class="karen-notes-sidebar" aria-label="Companion Notes">
+                    <div class="notes-title">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                        STUDY & NOTES
+                    </div>
+                    <div class="notes-list">
+                        <div class="note-card">
+                            <span class="note-time">Today</span>
+                            <span>Exploring multi-persona AI capabilities in JARVIS.</span>
+                        </div>
+                    </div>
+                </aside>
+            </main>
+
+            <footer class="karen-dock">
+                <button class="karen-mic-btn btn-mic-toggle" title="Toggle Microphone" aria-label="Toggle microphone">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>
+                </button>
+                <input id="karen-cmd-input" class="karen-input" type="text" placeholder="Ask Karen anything..." autocomplete="off">
+                <button id="btn-karen-send" class="karen-send-btn">Send</button>
+            </footer>
+        </section>
+
+        <!-- ===================================================================
+             4. EDITH — MISSION CONTROL / DEFENSE INTELLIGENCE
+             =================================================================== -->
+        <section id="view-edith" class="persona-view" role="region" aria-label="EDITH Mission Control">
+            <header class="edith-header">
+                <div class="clearance-info">
+                    <span class="edith-title">E.D.I.T.H.</span>
+                    <span class="clearance-badge">CLEARANCE: PROTOCOL 4</span>
+                </div>
+                <div class="system-clock" id="edith-clock">UTC 00:00:00</div>
+                <div class="persona-selector-bar">
+                    <button class="persona-pill-btn" data-persona-target="jarvis">JARVIS</button>
+                    <button class="persona-pill-btn" data-persona-target="friday">FRIDAY</button>
+                    <button class="persona-pill-btn" data-persona-target="karen">KAREN</button>
+                    <button class="persona-pill-btn active" data-persona-target="edith">EDITH</button>
+                    <button class="btn-core btn-open-voice-settings" title="Voice Configuration" aria-label="Open voice settings">VOICE</button>
+                </div>
+            </header>
+
+            <main class="edith-grid">
+                <!-- Left: Tactical Radar & Coordinates -->
+                <div class="radar-column">
+                    <div class="radar-title">TACTICAL RETICLE</div>
+                    <div class="radar-wrap">
+                        <canvas id="edith-canvas"></canvas>
+                    </div>
+                    <div class="telemetry-block">
+                        <div class="telem-row"><span>CPU UTILIZATION:</span><span id="edith-cpu-val">--%</span></div>
+                        <div class="telem-row"><span>RAM UTILIZATION:</span><span id="edith-ram-val">--%</span></div>
+                        <div class="telem-row"><span>SECURITY PROTOCOL:</span><span>STRICT</span></div>
+                        <div class="telem-row"><span>AUTHORIZATION:</span><span>REQUIRED</span></div>
+                    </div>
+                </div>
+
+                <!-- Center: Directives & Action Approval Card -->
+                <div class="mission-column">
+                    <div class="edith-directive-card" role="log" aria-live="polite">
+                        <strong>SECURITY STATUS: ARMED</strong><br>
+                        EDITH tactical defense protocols active. Standing by for high-clearance command directives.
+                    </div>
+                    <div class="approval-card-container">
+                        <div class="approval-title">CRITICAL ACTION AUTHORIZATION</div>
+                        <div class="pending-action-box">
+                            <div class="action-desc">No destructive operations currently pending approval.</div>
+                            <div class="action-btn-row">
+                                <button class="edith-confirm-btn" disabled>CONFIRM</button>
+                                <button class="edith-abort-btn" disabled>ABORT</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Right: Live Audit Log -->
+                <div class="audit-column">
+                    <div class="audit-header">SECURITY AUDIT STREAM</div>
+                    <div class="audit-stream">
+                        <div class="audit-entry">[00:00:01] Defensive perimeter initialized.</div>
+                        <div class="audit-entry warn">[00:00:02] Command verification gate armed.</div>
+                        <div class="audit-entry">[00:00:03] Monospace audit stream logging to SQLite.</div>
+                    </div>
+                </div>
+            </main>
+
+            <footer class="edith-dock">
+                <button class="edith-mic-btn btn-mic-toggle" title="Toggle Microphone" aria-label="Toggle microphone">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>
+                </button>
+                <span class="terminal-prompt">EDITH:&gt;</span>
+                <input id="edith-cmd-input" class="terminal-input" type="text" placeholder="Authorize tactical directive..." autocomplete="off">
+                <button id="btn-edith-send" class="terminal-submit-btn">EXECUTE</button>
+            </footer>
+        </section>
+    </div>
+
+    <!-- ===================================================================
+         VOICE SETTINGS MODAL
+         =================================================================== -->
+    <div id="voice-settings-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="modal-voice-title">
+        <div class="modal-card">
+            <header class="modal-header">
+                <div id="modal-voice-title" class="modal-title">VOICE SYNTHESIS CONFIGURATION</div>
+                <button class="btn-core close-voice-modal" aria-label="Close voice settings modal">&times;</button>
+            </header>
+            <div class="modal-body">
+                <div>
+                    <label style="font-size:11px; font-family:var(--font-mono); color:#94a3b8; display:block; margin-bottom:4px;">SELECT PERSONA</label>
+                    <select id="voice-persona-select" class="btn-core" style="width:100%; text-align:left; padding:8px;">
+                        <option value="jarvis">JARVIS (Cinematic Intelligence)</option>
+                        <option value="friday">FRIDAY (Tactical Response)</option>
+                        <option value="karen">KAREN (Friendly Companion)</option>
+                        <option value="edith">EDITH (Precision Defense)</option>
+                    </select>
+                </div>
+
+                <div style="display:grid; grid-template-columns:1fr 1fr; gap:14px;">
+                    <div>
+                        <div style="display:flex; justify-content:space-between; font-size:11px; font-family:var(--font-mono); color:#94a3b8; margin-bottom:4px;">
+                            <span>SPEED / LENGTH SCALE</span>
+                            <span id="voice-speed-val">1.00</span>
+                        </div>
+                        <input id="voice-speed-slider" type="range" min="0.75" max="1.35" step="0.05" value="1.0" style="width:100%;">
+                    </div>
+                    <div>
+                        <div style="display:flex; justify-content:space-between; font-size:11px; font-family:var(--font-mono); color:#94a3b8; margin-bottom:4px;">
+                            <span>EXPRESSIVENESS / NOISE</span>
+                            <span id="voice-noise-val">0.67</span>
+                        </div>
+                        <input id="voice-noise-slider" type="range" min="0.2" max="0.95" step="0.05" value="0.67" style="width:100%;">
+                    </div>
+                </div>
+
+                <div>
+                    <div style="display:flex; justify-content:space-between; font-size:11px; font-family:var(--font-mono); color:#94a3b8; margin-bottom:4px;">
+                        <span>SYNTHESIS VOLUME</span>
+                        <span id="voice-volume-val">1.00</span>
+                    </div>
+                    <input id="voice-volume-slider" type="range" min="0.4" max="1.5" step="0.05" value="1.0" style="width:100%;">
+                </div>
+
+                <div>
+                    <label style="font-size:11px; font-family:var(--font-mono); color:#94a3b8; display:block; margin-bottom:4px;">SAMPLE PREVIEW PHRASE</label>
+                    <input id="voice-test-phrase" class="btn-core" type="text" style="width:100%; text-align:left; padding:8px;" value="Voice parameters operational.">
+                </div>
+
+                <div>
+                    <label style="font-size:11px; font-family:var(--font-mono); color:#94a3b8; display:block; margin-bottom:6px;">AVAILABLE PIPER VOICE CATALOG</label>
+                    <div id="voice-catalog-list" style="display:flex; flex-direction:column; gap:6px; max-height:140px; overflow-y:auto;">
+                        <!-- Rendered by voice_settings.js -->
+                    </div>
+                </div>
+            </div>
+            <footer class="modal-footer">
+                <button id="btn-test-voice" class="btn-core">TEST VOICE</button>
+                <button id="btn-save-voice" class="btn-core" style="background:#0284c7; border-color:#38bdf8; color:#fff;">SAVE PROFILE</button>
+                <button class="btn-core close-voice-modal">CLOSE</button>
+            </footer>
+        </div>
+    </div>
+
+    <!-- Toast Notifications Container -->
+    <div id="toast-container" aria-live="polite"></div>
+
+    <!-- Scripts -->
+    <script src="js/visualizers.js"></script>
+    <script src="js/voice_settings.js"></script>
+    <script src="js/app.js"></script>
+</body>
+</html>

@@ -25,6 +25,12 @@ import socket
 import gi
 import webbrowser
 import datetime
+import persona_manager
+import memory_manager
+import network_permission
+import tool_registry
+import voice_manager
+import ollama_service
 
 
 def _default_browser_app():
@@ -35,9 +41,17 @@ def _default_browser_app():
 
 
 def open_url_browser(url):
-    """Open |url| in the desktop's default https browser via Gio, so the app
-    command opens the SAME browser the user uses (instead of Python's webbrowser
-    heuristic). Falls back to webbrowser if Gio/Glib isn't available."""
+    """Open |url| in the desktop's default https browser via Gio, guarded by
+    offline-first network permissions."""
+    allowed = network_permission.request_network_access(
+        action="OPEN_BROWSER_URL",
+        destination=url,
+        data_summary="Outbound browser request",
+        window=WINDOW
+    )
+    if not allowed:
+        print(f"[OfflineSecurity] Blocked outbound URL navigation: {url}")
+        return False
     try:
         app = _default_browser_app()
         if app:
@@ -76,7 +90,7 @@ MPV_SOCK = "/tmp/jarvis-mpv.sock"
 BROWSER_SCHEME = os.environ.get("JARVIS_BROWSER_SCHEME", None)   # e.g. "firefox" forces the firefox scheme on desktop Linux
 
 # Voice recognition tuning
-TTS_COOLDOWN   = 0.30   # seconds to wait after TTS playback ends before re-listening (prevents self-trigger)
+TTS_COOLDOWN   = 1.0    # let speaker echo decay before the next voice capture
 WHISPER_BEAM   = 3      # beam_size for Whisper decoding (higher = more accurate, slightly slower)
 WAKE_BEEP_HZ   = 880   # earcon frequency in Hz
 WAKE_BEEP_MS   = 120   # earcon duration in milliseconds
@@ -304,6 +318,7 @@ HTML_GUI = r"""<!DOCTYPE html>
     <div>MEMORY: <b id="b-mem">0</b></div>
 </div>
 <div class="hud" id="controls">
+    <button class="btn" id="btn-persona" title="Switch Persona">PERSONAS</button>
     <button class="btn access" id="btn-access" data-level="LOCKED">ACCESS</button>
     <button class="btn" id="btn-log">LOG</button>
 </div>
@@ -685,6 +700,9 @@ HTML_GUI = r"""<!DOCTYPE html>
     $('btn-access').onclick = function () {
         try { if (window.pywebview && window.pywebview.api) window.pywebview.api.cycle_access(); } catch (e) {}
     };
+    $('btn-persona').onclick = function () {
+        try { if (window.pywebview && window.pywebview.api) window.pywebview.api.cycle_persona(); } catch (e) {}
+    };
 })();
 </script>
 </body>
@@ -747,6 +765,7 @@ FILLER_WORDS = {
     "to", "for", "some", "a", "an", "the", "hey", "jarvis", "of",
     "start", "run", "close", "quit", "exit", "kill", "app", "application", "program",
     "okay", "ok", "just", "thats", "that", "its", "it", "so", "well", "yeah", "actually", "at", "is",
+    "any", "youtubr",
 }
 
 
@@ -2603,6 +2622,8 @@ class Api:
         threading.Thread(target=_cycle_access_worker, args=(WINDOW,), daemon=True).start()
 
     def permission_response(self, req_id, allowed):
+        if network_permission.resolve_permission_request(req_id, allowed):
+            return
         item = _perm_pending.get(req_id)
         if item:
             item["allowed"] = bool(allowed)
@@ -2615,6 +2636,60 @@ class Api:
                 process_command(text, WINDOW)
                 ui_status(WINDOW, "Standby")
             threading.Thread(target=_run_text, daemon=True).start()
+
+    def switch_persona(self, persona_id):
+        return switch_persona_handler(persona_id)
+
+    def cycle_persona(self):
+        curr = persona_manager.get_active_persona().id
+        order = ["jarvis", "friday", "karen", "edith"]
+        idx = order.index(curr) if curr in order else 0
+        next_id = order[(idx + 1) % len(order)]
+        return switch_persona_handler(next_id)
+
+    def submit_persona_text(self, persona_id, text):
+        text = (text or "").strip()
+        if not text:
+            return
+        def _run_persona():
+            pid = persona_id.lower().strip()
+            reply = ollama_service.generate_chat(pid, text)
+            if WINDOW is not None:
+                try:
+                    WINDOW.evaluate_js(f"if (typeof receivePersonaResponse === 'function') receivePersonaResponse({json.dumps(reply)});")
+                except Exception as e:
+                    print(f"Persona response JS error: {e}")
+            voice_manager.synthesize_and_play(reply, persona_id=pid)
+        threading.Thread(target=_run_persona, daemon=True).start()
+
+    def execute_tool(self, persona_id, tool_name, args=None):
+        def _run_tool():
+            res = tool_registry.execute_tool(persona_id, tool_name, args or {})
+            if WINDOW is not None:
+                try:
+                    WINDOW.evaluate_js(f"if (typeof receiveToolResult === 'function') receiveToolResult({json.dumps(tool_name)}, {json.dumps(res)});")
+                except Exception as e:
+                    print(f"Tool result JS error: {e}")
+        threading.Thread(target=_run_tool, daemon=True).start()
+
+
+def switch_persona_handler(persona_id):
+    """Switch active persona, load its dedicated UI, and configure voice profile."""
+    p = persona_manager.set_active_persona(persona_id)
+    print(f"[Platform] Switched active persona to: {p.name} ({p.id})")
+    if WINDOW is not None:
+        if p.id == "jarvis":
+            WINDOW.load_html(HTML_GUI)
+            ui_init(WINDOW)
+            respond(WINDOW, "JARVIS systems restored and ready, sir.", "Standby")
+        else:
+            tpl_path = os.path.join(JARVIS_DIR_ABS, "ui", f"persona_{p.id}.html")
+            if os.path.exists(tpl_path):
+                with open(tpl_path, "r", encoding="utf-8") as f:
+                    html_content = f.read()
+                WINDOW.load_html(html_content)
+                voice_manager.synthesize_and_play(f"Switched to {p.name}. Ready.", persona_id=p.id)
+    return p.to_dict()
 
 
 def _cycle_access_worker(window):
@@ -2755,6 +2830,20 @@ def _process_command(command, window):
 
     ui_message(window, "user", command)
 
+    # Spoken multi-persona switching
+    if norm in ["switch to friday", "switch persona to friday", "activate friday", "hey friday"]:
+        switch_persona_handler("friday")
+        return
+    if norm in ["switch to karen", "switch persona to karen", "activate karen", "hey karen"]:
+        switch_persona_handler("karen")
+        return
+    if norm in ["switch to edith", "switch persona to edith", "activate edith", "hey edith"]:
+        switch_persona_handler("edith")
+        return
+    if norm in ["switch to jarvis", "switch persona to jarvis", "activate jarvis"]:
+        switch_persona_handler("jarvis")
+        return
+
     if handle_hey_jarvis(window, norm):
         return
 
@@ -2808,7 +2897,7 @@ def _process_command(command, window):
     elif not _buddy and wants_play(norm):
         song = clean_query(norm)
         if song:
-            respond(window, f"Right away. Playing {song}.", "Playing Media...")
+            respond(window, "Starting playback.", "Playing Media...")
             play_on_youtube(song)
         else:
             respond(window, "Opening YouTube.", "Browsing...")
