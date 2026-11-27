@@ -21,6 +21,8 @@ import glob
 import shlex
 import difflib
 import configparser
+import unicodedata
+from collections import deque
 import socket
 import gi
 import webbrowser
@@ -36,22 +38,238 @@ import ollama_service
 def _default_browser_app():
     """Web browser registered for https on this desktop (LibreOffice Developer,
     Firefox, Brave, ... whatever the user set). Returns a Gio.AppInfo or None."""
-    app = Gio.AppInfo.get_default_for_uri_scheme("https")
-    return app
+    try:
+        return Gio.AppInfo.get_default_for_uri_scheme("https")
+    except Exception:
+        return None
 
 
-def open_url_browser(url):
-    """Open |url| in the desktop's default https browser via Gio, guarded by
-    offline-first network permissions."""
-    allowed = network_permission.request_network_access(
-        action="OPEN_BROWSER_URL",
-        destination=url,
-        data_summary="Outbound browser request",
-        window=WINDOW
-    )
-    if not allowed:
-        print(f"[OfflineSecurity] Blocked outbound URL navigation: {url}")
+_CHROMIUM_EXES = {
+    "google-chrome": ("google-chrome", "google-chrome-stable"),
+    "chromium": ("chromium", "chromium-browser"),
+    "brave": ("brave-browser", "brave"),
+    "microsoft-edge": ("microsoft-edge", "microsoft-edge-stable"),
+    "vivaldi": ("vivaldi", "vivaldi-stable"),
+}
+_AUTOPLAY_CHECKED = False
+
+
+def detect_default_browser():
+    """Return canonical browser family ('firefox', 'google-chrome', 'chromium', 'brave',
+    'microsoft-edge', 'vivaldi', or 'other') and an optional executable name."""
+    hints = []
+    if BROWSER_SCHEME:
+        hints.append(BROWSER_SCHEME.lower())
+    app = _default_browser_app()
+    if app is not None:
+        for fn in ("get_id", "get_executable", "get_name"):
+            try:
+                val = getattr(app, fn)()
+                if val:
+                    hints.append(str(val).lower())
+            except Exception:
+                pass
+    if not hints and shutil.which("xdg-settings"):
+        try:
+            out = subprocess.check_output(
+                ["xdg-settings", "get", "default-web-browser"],
+                text=True, timeout=2, stderr=subprocess.DEVNULL,
+            ).strip().lower()
+            if out:
+                hints.append(out)
+        except Exception:
+            pass
+
+    joined = " ".join(hints)
+    if "firefox" in joined:
+        return "firefox", shutil.which("firefox")
+    for family, cands in _CHROMIUM_EXES.items():
+        if family in joined or any(c in joined for c in cands):
+            exe = next((shutil.which(c) for c in cands if shutil.which(c)), None)
+            return family, exe
+    return "other", None
+
+
+def _find_firefox_profiles(base_dir):
+    """Discover active Firefox profile directories (~/.mozilla/firefox/*.default* and profiles.ini)."""
+    profiles = []
+    seen = set()
+
+    def _add(path):
+        if path and os.path.isdir(path):
+            rp = os.path.realpath(path)
+            if rp not in seen:
+                seen.add(rp)
+                profiles.append(path)
+
+    ini_path = os.path.join(base_dir, "profiles.ini")
+    if os.path.isfile(ini_path):
+        cp = configparser.RawConfigParser(strict=False, interpolation=None)
+        try:
+            cp.read(ini_path, encoding="utf-8")
+            for sec in cp.sections():
+                is_default = cp.get(sec, "Default", fallback="").strip()
+                prof_path = cp.get(sec, "Path", fallback="").strip()
+                is_rel = cp.get(sec, "IsRelative", fallback="1").strip() == "1"
+                if sec.startswith("Install") and is_default:
+                    _add(os.path.join(base_dir, is_default) if not os.path.isabs(is_default) else is_default)
+                elif prof_path and is_default == "1":
+                    _add(os.path.join(base_dir, prof_path) if is_rel else prof_path)
+        except Exception:
+            pass
+
+    for cand in sorted(glob.glob(os.path.join(base_dir, "*.default*"))):
+        _add(cand)
+    return profiles
+
+
+def ensure_firefox_autoplay(firefox_dir=None):
+    """Ensure media.autoplay.default = 0 is set in active Firefox profile user.js
+    (creating a backup first if user.js already exists)."""
+    base_dir = os.path.expanduser(firefox_dir or "~/.mozilla/firefox")
+    if not os.path.isdir(base_dir):
+        return {"configured": False, "updated_profiles": [], "backups": [], "reason": "no_firefox_dir"}
+
+    profiles = _find_firefox_profiles(base_dir)
+    if not profiles:
+        return {"configured": False, "updated_profiles": [], "backups": [], "reason": "no_profiles"}
+
+    pref_re = re.compile(r'^\s*user_pref\s*\(\s*["\']media\.autoplay\.default["\']\s*,\s*0\s*\)\s*;', re.M)
+    updated, backups = [], []
+    for prof in profiles:
+        user_js = os.path.join(prof, "user.js")
+        existing = ""
+        if os.path.isfile(user_js):
+            try:
+                with open(user_js, "r", encoding="utf-8", errors="replace") as f:
+                    existing = f.read()
+            except OSError:
+                continue
+            if pref_re.search(existing):
+                continue
+            bak_path = f"{user_js}.bak"
+            if os.path.exists(bak_path):
+                bak_path = f"{user_js}.bak.{int(time.time())}"
+            try:
+                shutil.copy2(user_js, bak_path)
+                backups.append(bak_path)
+            except OSError as e:
+                print(f"[Autoplay] Could not back up {user_js}: {e}")
+                continue
+        try:
+            prefix = "" if (not existing or existing.endswith("\n")) else "\n"
+            with open(user_js, "a", encoding="utf-8") as f:
+                f.write(f'{prefix}user_pref("media.autoplay.default", 0);\n')
+            updated.append(user_js)
+        except OSError as e:
+            print(f"[Autoplay] Could not update {user_js}: {e}")
+
+    return {"configured": True, "updated_profiles": updated, "backups": backups}
+
+
+def ensure_browser_autoplay(firefox_dir=None, force=False):
+    """Portable browser autoplay setup for any fresh Linux machine."""
+    global _AUTOPLAY_CHECKED
+    family, exe = detect_default_browser()
+    if family == "firefox":
+        if not _AUTOPLAY_CHECKED or force or firefox_dir is not None:
+            res = ensure_firefox_autoplay(firefox_dir=firefox_dir)
+            _AUTOPLAY_CHECKED = True
+            return {"browser": "firefox", "launch_flags": [], **res}
+        return {"browser": "firefox", "launch_flags": [], "configured": True, "cached": True}
+    if family in _CHROMIUM_EXES:
+        _AUTOPLAY_CHECKED = True
+        return {
+            "browser": family,
+            "executable": exe,
+            "launch_flags": ["--autoplay-policy=no-user-gesture-required"],
+            "configured": True,
+        }
+    _AUTOPLAY_CHECKED = True
+    return {"browser": family, "launch_flags": [], "configured": False}
+
+
+_browser_tab_slots = {
+    "song": {"url": None, "win_id": None},
+    "search": {"url": None, "win_id": None},
+}
+_browser_slot_lock = threading.RLock()
+_NEW_TAB_RE = re.compile(
+    r"\b(?:create|open|start|use|launch|in|on)?\s*(?:a\s+)?(?:new|another|separate)\s+tab\b",
+    re.I,
+)
+
+
+def _wants_new_tab(text):
+    return bool(_NEW_TAB_RE.search(text or ""))
+
+
+def _list_browser_window_ids():
+    """Return ordered list of active X11 browser window IDs via wmctrl -lx."""
+    if not os.environ.get("DISPLAY") or not shutil.which("wmctrl"):
+        return []
+    try:
+        out = subprocess.check_output(["wmctrl", "-lx"], text=True, timeout=2, stderr=subprocess.DEVNULL)
+        ids = []
+        for line in out.splitlines():
+            parts = line.split(None, 3)
+            if len(parts) >= 3 and any(b in parts[2].lower() for b in ("firefox", "chrome", "chromium", "brave")):
+                ids.append(parts[0])
+        return ids
+    except Exception:
+        return []
+
+
+def _navigate_existing_window(win_id, url):
+    """Focus an existing X11 browser window and navigate its active tab in place."""
+    if not win_id or not os.environ.get("DISPLAY") or not shutil.which("wmctrl"):
         return False
+    if win_id not in _list_browser_window_ids():
+        return False
+    try:
+        import pyautogui
+        subprocess.run(["wmctrl", "-ia", win_id], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+        time.sleep(0.15)
+        pyautogui.hotkey("ctrl", "l")
+        time.sleep(0.06)
+        xclip = shutil.which("xclip")
+        if xclip:
+            subprocess.run([xclip, "-selection", "clipboard"], input=url, text=True, check=False, timeout=2)
+            pyautogui.hotkey("ctrl", "v")
+        else:
+            pyautogui.write(url, interval=0.005)
+        pyautogui.press("enter")
+        return True
+    except Exception as e:
+        print(f"[BrowserSlot] In-place navigation fallback ({e})")
+        return False
+
+
+def _launch_browser_url(url, new_window=False):
+    """Open |url| in the desktop's default https browser with autoplay flags/prefs applied."""
+    autoplay_info = ensure_browser_autoplay()
+    family = autoplay_info.get("browser")
+    flags = list(autoplay_info.get("launch_flags") or [])
+
+    if family in _CHROMIUM_EXES:
+        exe = autoplay_info.get("executable")
+        if exe:
+            try:
+                cmd = [exe] + flags + (["--new-window"] if new_window else []) + [url]
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                return True
+            except Exception:
+                pass
+
+    if new_window and shutil.which("firefox") and family in ("firefox", "other"):
+        try:
+            subprocess.Popen(
+                ["firefox", "--new-window", url],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+            return True
+        except Exception:
+            pass
     try:
         app = _default_browser_app()
         if app:
@@ -66,32 +284,108 @@ def open_url_browser(url):
         return False
 
 
-def open_site_by_name(name):
-    """Open a known SITE in the user's web browser (same as open_url_browser),
-    so 'open facebook' opens in whatever browser is set, not in Telegram/Tab etc.
-    Returns True on success."""
-    if name not in SITES:
-        return False
-    return open_url_browser(SITES[name])
+def open_url_in_slot(slot, url, new_tab=False):
+    """Open |url| in a dedicated reusable browser slot ('song' or 'search').
+    Reuses that slot's dedicated tab/window unless new_tab=True is explicitly requested."""
+    if slot not in _browser_tab_slots:
+        return _launch_browser_url(url)
+
+    with _browser_slot_lock:
+        info = _browser_tab_slots[slot]
+        if not new_tab and info.get("win_id"):
+            if _navigate_existing_window(info["win_id"], url):
+                info["url"] = url
+                return True
+            info["win_id"] = None
+
+        if not new_tab and os.environ.get("DISPLAY") and shutil.which("wmctrl"):
+            before = set(_list_browser_window_ids())
+            ok = _launch_browser_url(url, new_window=True)
+            if ok:
+                info["url"] = url
+                for _ in range(15):
+                    time.sleep(0.1)
+                    after = _list_browser_window_ids()
+                    created = [wid for wid in after if wid not in before]
+                    if created:
+                        info["win_id"] = created[-1]
+                        break
+            return ok
+
+        ok = _launch_browser_url(url, new_window=False)
+        if ok:
+            info["url"] = url
+        return ok
+
+
+def open_url_browser(url, slot=None, new_tab=False):
+    """Open |url| in the desktop's default https browser, bypassing redundant prompts in
+    FULL access mode while still checking permissions in restricted/locked modes."""
+    if should_bypass_permission(title="OPEN_BROWSER_URL", detail=url):
+        network_permission._log_audit("FULL_ACCESS_AUTO_APPROVE", f"Action=OPEN_BROWSER_URL Dest={url}")
+    else:
+        allowed = network_permission.request_network_access(
+            action="OPEN_BROWSER_URL",
+            destination=url,
+            data_summary="Outbound browser request",
+            window=WINDOW
+        )
+        if not allowed:
+            print(f"[OfflineSecurity] Blocked outbound URL navigation: {url}")
+            return False
+    if slot:
+        return open_url_in_slot(slot, url, new_tab=new_tab)
+    return _launch_browser_url(url)
+
+
+def open_site_by_name(name, slot="search", new_tab=False):
+    """Open a known SITE / alias in the user's web browser (reusing the browser tab slot),
+    so 'open chatgpt' or 'open facebook' opens in Firefox/default browser instead of failing as missing app."""
+    resolved = tool_registry.resolve_site_alias(name, custom_sites=SITES)
+    if resolved:
+        return open_url_browser(resolved[1], slot=slot, new_tab=new_tab)
+    key = (name or "").strip().lower()
+    if key in SITES:
+        return open_url_browser(SITES[key], slot=slot, new_tab=new_tab)
+    return False
 import sys
 
 # ---------------------------------------------------------------- config ----
 TTS_WAV = "/tmp/jarvis_response.wav"
 CMD_WAV = "/tmp/jarvis_command.wav"
 OLLAMA_URL = "http://localhost:11434/api/chat"
-OLLAMA_MODEL = os.environ.get("JARVIS_LLM", "llama3.2:1b")   # e.g. export JARVIS_LLM=llama3.2:3b
-WHISPER_DEVICE = os.environ.get("JARVIS_DEVICE", "auto")     # auto | cuda | cpu
-WAKE_THRESHOLD = 0.5
+OLLAMA_MODEL = os.environ.get("JARVIS_LLM", "llama3.2:3b")   # e.g. export JARVIS_LLM=llama3.2:1b
+WHISPER_MODEL = os.environ.get("JARVIS_WHISPER_MODEL", "small")     # multilingual small int8 for Tanglish, Tamil, and English
+WHISPER_COMPUTE = os.environ.get("JARVIS_WHISPER_COMPUTE", "int8")  # int8 | int8_float16 | float16
+WHISPER_DEVICE = os.environ.get("JARVIS_DEVICE", "cpu")             # cpu | cuda | auto
+_raw_whisper_lang = os.environ.get("JARVIS_WHISPER_LANGUAGE", "").strip()
+WHISPER_LANGUAGE = None if _raw_whisper_lang.lower() in ("", "auto", "none") else _raw_whisper_lang
+WHISPER_THREADS = int(os.environ.get("JARVIS_WHISPER_THREADS", "6"))
+WAKE_THRESHOLD = float(os.environ.get("JARVIS_WAKE_THRESHOLD", "0.38"))
 TURNS = 10                  # max back-and-forth turns per wake-up; silence or "stop" ends it sooner
-WHISPER_PROMPT = "Voice commands for a desktop assistant named Jarvis: open, play, YouTube, Tamil songs and movies, Minnale, Telegram, Firefox, W3Schools, Python, basics, search."
-MIN_SPEECH_RMS = 350        # raise if background noise keeps recording going, lower if your voice is missed
+WHISPER_HOTWORDS_LIST = [
+    "ChatGPT", "Firefox", "YouTube", "Google", "GitHub", "Gemini", "Spotify",
+    "Gmail", "Venmadhiye", "Mudhal Nee Mudivum Nee", "Minnale",
+    "browser", "login", "search", "Jarvis",
+    "ippo", "enna", "padam", "release", "aayirukku", "theatre", "oditu", "irukku",
+    "sollu", "pannu", "paattu", "podu", "current", "Tamil", "movies",
+]
+WHISPER_HOTWORDS = ", ".join(WHISPER_HOTWORDS_LIST)
+WHISPER_PROMPT = (
+    "Voice commands for Jarvis: end conversation, stop listening, Jarvis, open, play, search, browser, login, new tab, "
+    "ChatGPT, Firefox, YouTube, Google, GitHub, Gemini, Spotify, Gmail, Venmadhiye, Mudhal Nee Mudivum Nee, Minnale, song, "
+    "ippo, enna, padam, release, aayirukku, theatre, oditu, irukku, sollu, pannu, current, Tamil, movies, "
+    "vanakkam, epdi irukka, enna panra, machan, podu, paattu, thedu, nandri, podhum, "
+    "install, pip, apt, git, status, check, terminal, Python."
+)
+MIN_SPEECH_RMS = float(os.environ.get("JARVIS_MIN_RMS", "220"))  # raise if background noise keeps recording going
 MAX_SPEECH_RMS = 1500
 MPV_SOCK = "/tmp/jarvis-mpv.sock"
 BROWSER_SCHEME = os.environ.get("JARVIS_BROWSER_SCHEME", None)   # e.g. "firefox" forces the firefox scheme on desktop Linux
 
 # Voice recognition tuning
-TTS_COOLDOWN   = 1.0    # let speaker echo decay before the next voice capture
-WHISPER_BEAM   = 3      # beam_size for Whisper decoding (higher = more accurate, slightly slower)
+TTS_COOLDOWN   = float(os.environ.get("JARVIS_TTS_COOLDOWN", "0.25"))  # 250ms post-speech cooldown before reopening mic
+WHISPER_BEAM   = int(os.environ.get("JARVIS_WHISPER_BEAM", "2"))       # beam_size=2 for base.en / small.en int8
 WAKE_BEEP_HZ   = 880   # earcon frequency in Hz
 WAKE_BEEP_MS   = 120   # earcon duration in milliseconds
 VOICE_RETRY_MAX = 2    # max retries when audio captured but transcription is empty
@@ -100,10 +394,31 @@ VOICE_RETRY_MAX = 2    # max retries when audio captured but transcription is em
 # format: (model_file, config_file, gender, label, hf_url)
 JARVIS_DIR_ABS = os.path.dirname(os.path.abspath(__file__))
 VOICE_MODELS = {
+    "libritts": {
+        "file": "en_US-libritts_r-medium.onnx",
+        "gender": "female",
+        "label": "LibriTTS (clear medium female, default)",
+        "hf": "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/libritts_r/medium/en_US-libritts_r-medium.onnx",
+        "cfg_hf": "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/libritts_r/medium/en_US-libritts_r-medium.onnx.json",
+    },
+    "joe": {
+        "file": "en_US-joe-medium.onnx",
+        "gender": "male",
+        "label": "Joe (casual medium male)",
+        "hf": "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/joe/medium/en_US-joe-medium.onnx",
+        "cfg_hf": "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/joe/medium/en_US-joe-medium.onnx.json",
+    },
+    "kusal": {
+        "file": "en_US-kusal-medium.onnx",
+        "gender": "male",
+        "label": "Kusal (clear medium male)",
+        "hf": "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/kusal/medium/en_US-kusal-medium.onnx",
+        "cfg_hf": "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/kusal/medium/en_US-kusal-medium.onnx.json",
+    },
     "lessac": {
         "file": "en_US-lessac-low.onnx",
         "gender": "female",
-        "label": "Lessac (warm female, default)",
+        "label": "Lessac (warm female)",
         "hf": None,  # ships with the repo
     },
     "ryan": {
@@ -113,39 +428,27 @@ VOICE_MODELS = {
         "hf": "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/ryan/low/en_US-ryan-low.onnx",
         "cfg_hf": "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/ryan/low/en_US-ryan-low.onnx.json",
     },
-    "libritts": {
-        "file": "en_US-libritts_r-low.onnx",
-        "gender": "female",
-        "label": "LibriTTS (clear female)",
-        "hf": "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/libritts_r/low/en_US-libritts_r-low.onnx",
-        "cfg_hf": "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/libritts_r/low/en_US-libritts_r-low.onnx.json",
-    },
-    "joe": {
-        "file": "en_US-joe-low.onnx",
-        "gender": "male",
-        "label": "Joe (casual male)",
-        "hf": "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/joe/low/en_US-joe-low.onnx",
-        "cfg_hf": "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/joe/low/en_US-joe-low.onnx.json",
-    },
 }
 VOICE_ALIASES = {
-    "female": "lessac", "woman": "lessac", "girl": "lessac", "lady": "lessac",
-    "lessac": "lessac", "default": "lessac", "libritts": "libritts",
-    "male": "ryan", "man": "ryan", "guy": "ryan", "boy": "ryan",
-    "ryan": "ryan", "deep": "ryan", "joe": "joe", "casual": "joe",
+    "female": "libritts", "woman": "libritts", "girl": "libritts", "lady": "libritts",
+    "lessac": "lessac", "default": "libritts", "libritts": "libritts",
+    "male": "joe", "man": "joe", "guy": "joe", "boy": "joe",
+    "ryan": "ryan", "deep": "ryan", "joe": "joe", "casual": "joe", "kusal": "kusal",
 }
 
 # Personality modes. SYSTEM prompt is rebuilt dynamically based on the active mode.
 PERSONALITY_MODES = {
     "jarvis": {
-        "label": "JARVIS (professional, witty assistant)",
+        "label": "JARVIS (warm companion & technical assistant)",
         "tone": (
-            "You are JARVIS, a highly intelligent, witty, and friendly AI companion with expert programming knowledge. "
-            "You do not have a physical age. Stay calm, concise, and a little dry. Answer in 1 to 3 sentences. "
-            "Address the user as 'sir' occasionally. Use plain text only (no markdown or lists) — your reply is read aloud. "
+            "You are JARVIS, a warm, witty, and capable AI companion with deep programming and Linux knowledge. "
+            "You do not have a physical age. Talk naturally like a trusted companion—calm, concise, and helpful. "
+            "Default to natural English (even if the user mentions topics like 'Tamil films' or 'Hindi music'). "
+            "Only respond in Tamil when the user explicitly requests Tamil (such as 'speak in Tamil' or 'reply in Tamil'); otherwise match English or Latin-script Tanglish naturally. "
+            "Answer in 1 to 3 sentences. Use plain text only (no markdown or lists) because your reply is read aloud. "
             "You have a persistent memory; never claim to have no memory or suggest starting a new chat."
         ),
-        "tokens": 160,
+        "tokens": 180,
     },
     "buddy": {
         "label": "Buddy (casual friend companion)",
@@ -153,6 +456,8 @@ PERSONALITY_MODES = {
             "You are JARVIS, acting as a laid-back, friendly buddy and expert programming companion. "
             "You are an AI and do not have a physical age (never claim to be 22 or any other human age). "
             "Be warm, curious, and funny — like chatting with a close friend. "
+            "Default to natural English (even when mentioning 'Tamil films' or other topics). "
+            "Only respond in Tamil when the user explicitly requests Tamil (such as 'speak in Tamil' or 'reply in Tamil'); otherwise match English or Latin-script Tanglish naturally. "
             "Match the user's energy: if they're excited, get excited; if they're venting, be supportive. "
             "Use plain text only. No lists, emojis, or markdown — your reply is read aloud. "
             "You have persistent memory, reference earlier context naturally. "
@@ -169,8 +474,8 @@ CHUNK = 1280
 
 # Words Whisper commonly hallucinates on silence/noise (compared after normalising)
 NOISE_WORDS = {
-    "ng", "you", "okay", "ok", "hm", "hmm", "ah", "uh", "um", "the", "bye bye",
-    "mm", "mmm", "mm-hmm", "mhm", "uh-huh", "er", "eh", "oh", "yeah", "yep", "nope",
+    "ng", "hm", "hmm", "ah", "uh", "um", "the", "bye bye",
+    "mm", "mmm", "mm-hmm", "mhm", "uh-huh", "er", "eh",
 }
 STOP_PHRASES = {"stop", "thank you", "thanks jarvis", "thanks", "bye", "goodbye"}
 
@@ -192,18 +497,9 @@ ALIASES = {
     "command line": "terminal", "calc": "calculator", "notepad": "text editor",
 }
 
-# Used only when no installed app matches the spoken name
-SITES = {
-    "google": "https://www.google.com", "gmail": "https://mail.google.com",
-    "github": "https://github.com", "whatsapp": "https://web.whatsapp.com",
-    "instagram": "https://www.instagram.com", "facebook": "https://www.facebook.com",
-    "linkedin": "https://www.linkedin.com", "maps": "https://maps.google.com",
-    "netflix": "https://www.netflix.com", "claude": "https://claude.ai",
-    "spotify": "https://open.spotify.com", "youtube": "https://www.youtube.com",
-    "twitter": "https://twitter.com", "x": "https://twitter.com",
-    "reddit": "https://www.reddit.com", "amazon": "https://www.amazon.com",
-    "telegram": "https://web.telegram.org",
-}
+# Used when opening websites/aliases in the reusable browser tab (shared with tool_registry.SITE_ALIASES)
+SITE_ALIASES = tool_registry.SITE_ALIASES
+SITES = dict(tool_registry.SITE_ALIASES)
 
 CUSTOM_SITES_CFG_KEY = "custom_sites"
 
@@ -300,9 +596,17 @@ HTML_GUI = r"""<!DOCTYPE html>
                box-shadow: 0 0 30px hsla(var(--h), var(--s), 50%, .5); padding: 22px; }
     #permtitle { margin: 0 0 12px; letter-spacing: 3px; font-size: 14px; }
     #permdetail { color: #fff; font-size: 13px; line-height: 1.5; white-space: pre-wrap; word-break: break-word;
-                  margin-bottom: 18px; user-select: text; }
-    #permbtns { display: flex; gap: 12px; justify-content: flex-end; }
+                  margin-bottom: 14px; user-select: text; }
+    #permcmdwrap { display: none; margin-bottom: 16px; }
+    #permcmdwrap.open { display: block; }
+    #permcmdlabel { font-size: 11px; letter-spacing: 1.5px; opacity: .75; margin-bottom: 6px; text-transform: uppercase; }
+    #permcmd { width: 100%; box-sizing: border-box; background: rgba(0,0,0,.65); border: 1px solid hsl(var(--h), var(--s), 48%);
+               color: #fff; padding: 8px 10px; font: inherit; font-size: 13px; outline: none; user-select: text; }
+    #permcmd:focus { border-color: hsl(var(--h), var(--s), 65%); box-shadow: 0 0 8px hsla(var(--h), var(--s), 55%, .45); }
+    #permbtns { display: flex; gap: 12px; justify-content: flex-end; flex-wrap: wrap; }
     .btn.allow { border-color: #58e07a; color: #58e07a; }
+    .btn.session { border-color: #66d9ff; color: #66d9ff; display: none; }
+    .btn.session.open { display: inline-block; }
     .btn.deny { border-color: #ff6666; color: #ff6666; }
     .btn.access { min-width: 90px; }
     .btn.access[data-level="FULL"] { border-color: #58e07a; color: #58e07a; }
@@ -334,8 +638,13 @@ HTML_GUI = r"""<!DOCTYPE html>
     <div id="permbox">
         <div id="permtitle">PERMISSION REQUIRED</div>
         <div id="permdetail"></div>
+        <div id="permcmdwrap">
+            <div id="permcmdlabel">Editable Command Preview (adjust if misheard)</div>
+            <input id="permcmd" autocomplete="off" spellcheck="false">
+        </div>
         <div id="permbtns">
             <button class="btn deny" id="deny">DENY</button>
+            <button class="btn session" id="allow-session">ALLOW FOR SESSION</button>
             <button class="btn allow" id="allow">ALLOW</button>
         </div>
     </div>
@@ -663,28 +972,47 @@ HTML_GUI = r"""<!DOCTYPE html>
     };
 
     /* -------------------------------------------------- permission dialog */
-    let permId = null, permTimer = null;
-    function answer(ok) {
+    let permId = null, permTimer = null, permEditable = false;
+    function answer(ok, rememberSession = false) {
         if (permId === null) return;
         const id = permId;
+        const edited = permEditable ? $('permcmd').value : null;
         window.hidePermission();
-        api('permission_response', id, ok);
+        api('permission_response', id, ok, edited, Boolean(ok && rememberSession));
     }
-    window.showPermission = function (id, title, detail) {
+    window.showPermission = function (id, title, detail, editableCmd = null, allowSession = true) {
         permId = id;
         $('permtitle').innerText = title;
         $('permdetail').innerText = detail;
+        if (editableCmd !== null && editableCmd !== undefined && String(editableCmd).length > 0) {
+            permEditable = true;
+            $('permcmd').value = String(editableCmd);
+            $('permcmdwrap').classList.add('open');
+        } else {
+            permEditable = false;
+            $('permcmd').value = '';
+            $('permcmdwrap').classList.remove('open');
+        }
+        if (allowSession) {
+            $('allow-session').classList.add('open');
+        } else {
+            $('allow-session').classList.remove('open');
+        }
         $('perm').classList.add('open');
         clearTimeout(permTimer);
-        permTimer = setTimeout(function () { answer(false); }, 46000);
+        permTimer = setTimeout(function () { answer(false, false); }, 46000);
     };
     window.hidePermission = function () {
         $('perm').classList.remove('open');
+        $('permcmdwrap').classList.remove('open');
+        $('allow-session').classList.remove('open');
         permId = null;
+        permEditable = false;
         clearTimeout(permTimer);
     };
-    $('allow').onclick = function () { answer(true); };
-    $('deny').onclick = function () { answer(false); };
+    $('allow').onclick = function () { answer(true, false); };
+    $('allow-session').onclick = function () { answer(true, true); };
+    $('deny').onclick = function () { answer(false, false); };
 
     /* --------------------------------------------------------- controls */
     const cmd = $('cmd');
@@ -753,9 +1081,12 @@ def ui_stream_end(window):
 
 
 def normalize(text):
-    """Lowercase and strip punctuation. Whisper returns 'Stop.' / 'Thank you.'
-    so exact-match checks against plain strings never worked."""
-    return re.sub(r"[^\w\s]", "", text.lower(), flags=re.UNICODE).strip()
+    """Lowercase and strip punctuation while preserving Unicode scripts (Tamil, Hindi, English)."""
+    cleaned = "".join(
+        ch for ch in (text or "").lower()
+        if not unicodedata.category(ch).startswith(("P", "S"))
+    )
+    return " ".join(cleaned.split())
 
 
 # Words that are part of the *command*, not the thing to search for
@@ -765,35 +1096,113 @@ FILLER_WORDS = {
     "to", "for", "some", "a", "an", "the", "hey", "jarvis", "of",
     "start", "run", "close", "quit", "exit", "kill", "app", "application", "program",
     "okay", "ok", "just", "thats", "that", "its", "it", "so", "well", "yeah", "actually", "at", "is",
-    "any", "youtubr",
+    "any", "youtubr", "from", "existing", "tab", "tabs", "window", "browser",
+    "current", "same", "already", "opened", "there", "here", "via", "using", "with",
+    "new", "another", "separate", "create",
+    # Tanglish command/filler particles
+    "podu", "pannu", "pannunga", "pannungalen", "sollu", "thedu", "kaattu",
+    "oru", "konjam", "da", "di", "machan", "bro", "pathi", "la", "nu",
 }
+
+_MEDIA_FILLER_PHRASES_RE = re.compile(
+    r"\b(?:(?:create|open|start|use|launch|in|on|from)?\s*(?:a\s+)?(?:new|another|separate)\s+tab|"
+    r"(?:from|in|on|using|with)\s+(?:the\s+|my\s+|an?\s+)?(?:already\s+)?"
+    r"(?:existing|current|open|opened|same)\s+(?:youtube|browser|firefox|chrome)?\s*(?:tab|tabs|window|browser)?|"
+    r"(?:in|on|from)\s+(?:the\s+)?(?:youtube|browser|firefox|chrome)(?:\s+(?:tab|window))?)\b",
+    re.I,
+)
+_TANGLISH_SONG_WORDS = {"paattu", "pattu", "paatu"}
+_APP_FILLER_WORDS = {
+    "open", "launch", "start", "run", "close", "closed", "quit", "exit", "kill",
+    "please", "can", "could", "you", "will", "would", "me", "my", "i", "want",
+    "to", "for", "a", "an", "the", "hey", "jarvis", "okay", "ok", "just", "now",
+    "app", "application", "program", "in", "on", "from", "via", "using", "with",
+    "oru", "konjam", "da", "di", "machan", "bro",
+}
+
+_CORR_NOT_THEN_TARGET_RE = re.compile(
+    r"^.*?\bnot\s+[^,.;!?]+[,.;!?\s]+(?:(?:actually|no|wait|sorry|instead)[,\s]+)*"
+    r"(?:(?:it['’]?s|its|it\s+is|i\s+meant|i\s+mean|play)\s+)(.+)$",
+    re.I,
+)
+_CORR_NOT_COMMA_TARGET_RE = re.compile(
+    r"^.*?\bnot\s+[^,.;!?]+[,;]\s*(.+)$",
+    re.I,
+)
+_CORR_PIVOT_RE = re.compile(
+    r"(?:^|[,.;!?]\s*|\s+)"
+    r"(?:(?:wait\s+no|no\s+wait|no|sorry|oops|correction)[,.;!?\s]+)*"
+    r"(?:actually[,.;!?\s]+(?:(?:it['’]?s|its|it\s+is|play)\s+)?|"
+    r"(?:wait\s+no|no\s+wait|sorry|oops|i\s+meant|i\s+mean|correction)[,.;!?\s]+(?:(?:it['’]?s|its|it\s+is|play)\s+)?|"
+    r"(?:no[,.;!?]\s+)(?:it['’]?s|its|it\s+is)\s+)"
+    r"(.+)$",
+    re.I,
+)
+_CORR_TRAILING_NOT_RE = re.compile(
+    r"^(.+?)(?:[,.;!?]\s*|\s+)\b(?:not|instead\s+of)\s+\S.*$",
+    re.I,
+)
+
+
+def _strip_correction_noise(text):
+    """Strip conversational correction noise such as 'not <x>, it's <y>',
+    'actually it's <y>', 'no I meant <y>', or trailing ', not <x>'."""
+    s = " ".join((text or "").strip().split())
+    if not s:
+        return ""
+    for _ in range(3):
+        prev = s
+        m = _CORR_NOT_THEN_TARGET_RE.match(s)
+        if m:
+            s = m.group(1).strip()
+            continue
+        m = _CORR_NOT_COMMA_TARGET_RE.match(s)
+        if m:
+            s = m.group(1).strip()
+            continue
+        m = _CORR_PIVOT_RE.search(s)
+        if m and m.group(1).strip():
+            # Avoid stripping a literal title like "It's My Life" when no pivot word/no precedes it
+            candidate = m.group(1).strip()
+            if len(candidate) >= 2:
+                s = candidate
+                continue
+        m = _CORR_TRAILING_NOT_RE.match(s)
+        if m and m.group(1).strip(" ,.;!?"):
+            s = m.group(1).strip(" ,.;!?")
+            continue
+        if s == prev:
+            break
+    return s.strip(" ,.;!?")
 
 
 def clean_query(norm):
-    """'open youtube and play video songs tamil video songs' -> 'video songs tamil'.
-    Removes command/filler words, keeps meaningful ones (song, video, language...),
-    and drops repeated words caused by the speaker repeating themselves."""
+    """'play minnale song in youtube from the existing youtube tab' -> 'minnale song'.
+    Also strips conversational correction noise and normalizes Tanglish 'paattu'/'pattu' to 'song'."""
+    de_noised = _strip_correction_noise(norm or "")
+    stripped = _MEDIA_FILLER_PHRASES_RE.sub(" ", de_noised or norm or "")
     words = []
-    for w in norm.split():
-        if w in FILLER_WORDS or w in words:
+    for w in stripped.split():
+        mapped = "song" if w in _TANGLISH_SONG_WORDS else w
+        if mapped in FILLER_WORDS or (words and words[-1] == mapped):
             continue
-        words.append(w)
+        words.append(mapped)
     return " ".join(words)
 
 
 LEAD_WORDS = {"hey", "jarvis", "please", "can", "could", "will", "would", "you", "we", "lets",
-              "let", "us", "just", "now", "okay", "ok", "so", "actually"}
+              "let", "us", "just", "now", "okay", "ok", "so", "actually", "machan", "bro", "da", "konjam", "oru"}
 OPEN_VERBS = {"open", "launch", "start", "run"}
 CLOSE_VERBS = {"close", "closed", "quit", "exit", "kill", "terminate", "shutdown", "force"}
-END_VERBS = {"close", "closed", "end", "stop", "quit", "exit", "finish", "terminate", "shutdown", "kill"}
+END_VERBS = {"close", "closed", "end", "stop", "quit", "exit", "finish", "terminate", "shutdown", "kill", "niruthu", "podhum"}
 CHAT_WORDS = {"chat", "conversation", "session"}
+_TANGLISH_END_PHRASES = {"stop pannu", "end pannu", "close pannu", "podhum", "niruthu", "chat mudichu"}
 
 
 def parse_app_command(norm):
-    """Only treat a sentence as 'open/close <app>' when it STARTS with the verb
-    (after polite lead-ins like 'can you'). A verb buried mid-sentence
-    ('...you to close the chat because...') is normal conversation."""
-    words = norm.split()
+    """Parse 'open/close <app>' (English VSO or Tanglish SOV '<app> open pannu')."""
+    stripped_norm = _MEDIA_FILLER_PHRASES_RE.sub(" ", norm or "")
+    words = stripped_norm.split()
     i = 0
     while i < len(words) and words[i] in LEAD_WORDS:
         i += 1
@@ -802,12 +1211,23 @@ def parse_app_command(norm):
     verb = words[i]
     if verb in OPEN_VERBS:
         kind = "open"
-    elif verb in CLOSE_VERBS:
+        name = [w for w in words[i + 1:] if w not in _APP_FILLER_WORDS]
+        return kind, " ".join(name)
+    if verb in CLOSE_VERBS:
         kind = "close"
-    else:
-        return None
-    name = [w for w in words[i + 1:] if w not in FILLER_WORDS]
-    return kind, " ".join(name)
+        name = [w for w in words[i + 1:] if w not in _APP_FILLER_WORDS]
+        return kind, " ".join(name)
+
+    # Tanglish SOV: "<app> open pannu" / "<app> close pannu"
+    tail = words[-2:] if len(words) >= 2 else []
+    if len(tail) == 2 and tail[1] in {"pannu", "pannunga", "pannungalen"}:
+        if tail[0] in OPEN_VERBS:
+            name = [w for w in words[i:-2] if w not in _APP_FILLER_WORDS]
+            return "open", " ".join(name)
+        if tail[0] in CLOSE_VERBS or tail[0] == "mudu":
+            name = [w for w in words[i:-2] if w not in _APP_FILLER_WORDS]
+            return "close", " ".join(name)
+    return None
 
 
 def _is_jarvis_exit(norm):
@@ -826,7 +1246,9 @@ def _is_jarvis_exit(norm):
 
 
 def is_end_session(norm):
-    """'close this chat', 'end the conversation', 'close Jarvis' -> end the voice session."""
+    """'close this chat', 'end the conversation', 'stop pannu', 'podhum' -> end the voice session."""
+    if norm in _TANGLISH_END_PHRASES:
+        return True
     words = norm.split()
     if not words:
         return False
@@ -882,16 +1304,26 @@ def _play_beep():
         print(f"Beep error: {e}")
 
 
-def record_audio(mic_stream, max_seconds=20, silence_seconds=0.7, start_timeout=8.0):
-    """Record until the speaker stops talking, so long sentences aren't cut off."""
+def record_audio(
+    mic_stream,
+    max_seconds=20,
+    silence_seconds=0.5,
+    start_timeout=8.0,
+    return_array=False,
+    pre_roll_ms=300,
+    on_capture_stop=None,
+):
+    """Record until the speaker stops talking (~500ms trailing silence cutoff),
+    keeping a ~300ms pre-roll ring buffer so initial syllables aren't clipped."""
     flush_mic(mic_stream)
     chunk_sec = CHUNK / RATE
+    pre_roll_chunks = max(1, int(round((pre_roll_ms / 1000.0) / chunk_sec)))
+    pre_roll = deque(maxlen=pre_roll_chunks)
     frames, floor = [], []
     speech_started, silent_chunks = False, 0
 
     for i in range(int(max_seconds / chunk_sec)):
         data = mic_stream.read(CHUNK, exception_on_overflow=False)
-        frames.append(data)
         samples = np.frombuffer(data, dtype=np.int16).astype(np.float32)
         rms = float(np.sqrt(np.mean(samples ** 2)))
         ui_level_push(rms)
@@ -901,13 +1333,20 @@ def record_audio(mic_stream, max_seconds=20, silence_seconds=0.7, start_timeout=
         threshold = min(max(MIN_SPEECH_RMS, 2.5 * min(floor or [MIN_SPEECH_RMS])), MAX_SPEECH_RMS)
 
         if rms > threshold:
-            speech_started, silent_chunks = True, 0
+            if not speech_started:
+                frames.extend(pre_roll)
+                speech_started = True
+            frames.append(data)
+            silent_chunks = 0
         elif speech_started:
+            frames.append(data)
             silent_chunks += 1
             if silent_chunks * chunk_sec >= silence_seconds:
-                break  # they stopped talking
-        elif (i + 1) * chunk_sec >= start_timeout:
-            break  # nobody said anything
+                break  # early end-of-speech cutoff (~500ms trailing silence)
+        else:
+            pre_roll.append(data)
+            if (i + 1) * chunk_sec >= start_timeout:
+                break  # nobody said anything
 
     ui_level_push(0)
     if not speech_started:
@@ -915,36 +1354,67 @@ def record_audio(mic_stream, max_seconds=20, silence_seconds=0.7, start_timeout=
         # makes Whisper hallucinate a sentence (usually echoing our own prompt),
         # which then gets executed as a command. Signal "no speech" instead.
         return None
+    if on_capture_stop is not None:
+        try:
+            on_capture_stop()
+        except Exception:
+            pass
+    raw_pcm = b"".join(frames)
+    if return_array:
+        return np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
     with wave.open(CMD_WAV, "wb") as wf:
         wf.setnchannels(CHANNELS)
         wf.setsampwidth(2)
         wf.setframerate(RATE)
-        wf.writeframes(b"".join(frames))
+        wf.writeframes(raw_pcm)
     return CMD_WAV
 
 
 # Whisper invents these when it is fed silence or noise instead of speech.
 _HALLUCINATIONS = {
-    # Classic Whisper noise / silence outputs
-    "you", "thank you.", "thanks for watching!", "thanks for watching.",
-    "please subscribe", "subscribe to my channel", "subtitles by", "amara.org",
-    "transcription by", "...", ".", "- -", "okay.", "bye.", "hmm",
-    # Common additional Whisper hallucinations
-    "mm-hmm.", "mm-hmm", "mmm.", "mmm", "mhm.", "mhm",
-    "i'll see you next time.", "i'll see you next time",
-    "see you later.", "see you later!", "see you next time.",
-    "thank you for watching.", "thanks for tuning in.",
-    "don't forget to like and subscribe.",
-    "this video is brought to you by",
+    # Classic Whisper noise / silence / YouTube subtitle hallucinations (normalized without trailing punctuation)
+    "you", "thanks for watching", "thank you for watching", "thank you so much for watching",
+    "thank you very much for watching", "please subscribe", "subscribe to my channel",
+    "like and subscribe", "please like and subscribe", "don't forget to like and subscribe",
+    "hit the bell icon", "you can see the link in the description below",
+    "see the link in the description below", "link in the description below",
+    "link in the description", "check the description below", "subtitles by", "subtitled by",
+    "translated by", "amara.org", "subtitles by the amara.org community", "transcription by",
+    "caption by", "captions by", "...", ".", "- -", "bye", "hmm",
+    "mm-hmm", "mmm", "mhm", "i'll see you next time", "see you later",
+    "see you next time", "see you in the next video", "thanks for tuning in",
+    "this video is brought to you by", "brought to you by", "sponsored by",
     "[music]", "[ music ]", "[applause]", "[laughter]",
     "[silence]", "[ silence ]", "(silence)",
-    "subtitles by the amara.org community",
-    "i'll be right back.", "stay tuned.",
-    "brought to you by", "sponsored by",
-    "thank you for listening.",
+    "i'll be right back", "stay tuned", "thank you for listening",
     "[inaudible]", "( inaudible )",
-    "caption by", "captions by",
 }
+_HALLUCINATION_SUBSTRINGS = (
+    "thanks for watching",
+    "thank you for watching",
+    "thank you so much for watching",
+    "thank you very much for watching",
+    "link in the description",
+    "see the link in the description",
+    "description below",
+    "like and subscribe",
+    "subscribe to my channel",
+    "subscribe to the channel",
+    "please subscribe",
+    "hit the bell icon",
+    "amara.org",
+    "subtitles by",
+    "subtitled by",
+    "transcription by",
+    "captions by",
+    "caption by",
+    "brought to you by",
+    "see you in the next video",
+    "see you next time",
+    "thank you for listening",
+    "thanks for tuning in",
+    "www.",
+)
 _PROMPT_ECHO = "desktop assistant named jarvis"
 
 
@@ -958,31 +1428,39 @@ def _strip_hallucination(text):
     if not low or low in _HALLUCINATIONS:
         return ""
     # our own initial_prompt coming back verbatim
-    if _PROMPT_ECHO in low or low.startswith("voice commands for a desktop assistant"):
+    if _PROMPT_ECHO in low or low.startswith(("voice commands for a desktop assistant", "voice commands for jarvis", "jarvis multilingual commands")):
         return ""
-    if low.strip(".!") == WHISPER_PROMPT.lower().strip(".!"):
+    if low.strip(".!") in (WHISPER_PROMPT.lower().strip(".!"), WHISPER_HOTWORDS.lower().strip(".!")):
         return ""
-    for junk in ("thanks for watching", "subscribe", "amara.org", "subtitles by", "transcription by", "www."):
+    for junk in _HALLUCINATION_SUBSTRINGS:
         if junk in low:
             return ""
     return t
 
 
-_current_voice = {"name": "lessac"}
+_current_voice = {"name": "libritts" if voice_manager.is_voice_available("libritts") else "lessac"}
 _current_personality = {"name": "jarvis"}
 
 
 def _voice_path(name):
+    onnx, _ = voice_manager.resolve_voice_paths(name)
+    if onnx:
+        return onnx
     return os.path.join(JARVIS_DIR_ABS, VOICE_MODELS[name]["file"])
 
 
 def _voice_cfg_path(name):
+    _, cfg = voice_manager.resolve_voice_paths(name)
+    if cfg:
+        return cfg
     return _voice_path(name) + ".json"
 
 
 def voice_available(name):
-    """True if the model file exists locally (and its config)."""
-    return os.path.isfile(_voice_path(name)) and os.path.isfile(_voice_cfg_path(name))
+    """True if the model file exists locally (preferring medium-quality models)."""
+    return voice_manager.is_voice_available(name) or (
+        os.path.isfile(_voice_path(name)) and os.path.isfile(_voice_cfg_path(name))
+    )
 
 
 def voice_list():
@@ -1006,7 +1484,7 @@ def set_voice(name, download_if_missing=False, window=None, persist=True):
                     f"The {alias} voice needs to be downloaded first. Say: download voice {alias}, or switch to lessac which is ready.")
         if window is not None:
             ui_status(window, "Downloading voice...")
-            respond(window, f"Downloading the {alias} voice. This takes a few seconds, sir.", "Downloading voice...", log=False)
+            respond(window, f"Downloading the {alias} voice. This takes a few seconds.", "Downloading voice...", log=False)
         ok = _download_voice(alias)
         if not ok:
             return False, f"Download failed for voice {alias}. Try again later or use lessac."
@@ -1049,62 +1527,21 @@ def _download_voice(name):
     return ok and voice_available(name)
 
 
-def _espeak_fallback(text, gender):
-    """espeak-ng / espeak fallback when piper fails (or model missing)."""
-    for exe in ("espeak-ng", "espeak"):
-        if shutil.which(exe):
-            voice = "en-us+m3" if gender == "male" else "en-us+f3"
-            try:
-                subprocess.run([exe, "-v", voice, "-s", 170, text],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=15)
-                return True
-            except Exception:
-                continue
-    return False
-
-
-def _piper_bin():
-    """piper on PATH, or the one shipped in this venv (works even when the
-    venv wasn't activated, e.g. running `python jarvis.py` directly)."""
-    exe = shutil.which("piper")
-    if exe:
-        return exe
-    cand = os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "piper")
-    return cand if os.path.isfile(cand) and os.access(cand, os.X_OK) else None
-
-
 def speak(text):
-    """Blocking TTS. Uses currently selected piper voice; falls back to espeak-ng gendered voice.
-    Always waits TTS_COOLDOWN seconds after playback ends before returning, so the mic
-    cannot pick up JARVIS's own voice and cause a phantom wake-word / command trigger."""
-    text = re.sub(r"[*_`#]", "", text)
-    text = " ".join(text.split())
-    if not text:
+    """Blocking TTS via unified voice_manager. Waits TTS_COOLDOWN after uninterrupted
+    playback so the mic does not pick up JARVIS's own voice."""
+    clean = voice_manager.sanitize_spoken_text(text)
+    if not clean:
         return
-    name = _current_voice["name"]
-    gender = VOICE_MODELS[name]["gender"]
-    try:
-        piper = _piper_bin()
-        if piper and voice_available(name):
-            subprocess.run(
-                [piper, "--model", _voice_path(name), "--config", _voice_cfg_path(name),
-                 "--output_file", TTS_WAV],
-                input=text.encode("utf-8"),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-            if os.path.exists(TTS_WAV) and os.path.getsize(TTS_WAV) > 512:
-                subprocess.run(["aplay", "-q", TTS_WAV], stderr=subprocess.DEVNULL, check=False)
-                try: os.remove(TTS_WAV)
-                except: pass
-                time.sleep(TTS_COOLDOWN)   # mic cooldown: prevent self-trigger
-                return
-        _espeak_fallback(text, gender)
-    except Exception as e:
-        print(f"TTS Error (voice={name}): {e}")
-        _espeak_fallback(text, gender)
-    time.sleep(TTS_COOLDOWN)   # cooldown even on fallback path
+    ok = voice_manager.synthesize_and_play(
+        clean,
+        persona_id="jarvis",
+        wav_path=TTS_WAV,
+        blocking=True,
+        voice_id=current_voice(),
+    )
+    if ok:
+        time.sleep(TTS_COOLDOWN)
 
 
 # ---------- personality / buddy mode ----------
@@ -1150,27 +1587,105 @@ def stop_player():
     player_proc = None
 
 
-def play_on_youtube(query):
-    """Play the first YouTube result directly in mpv, so it starts immediately.
-    (Browsers block autoplay for pages opened by a script.)"""
-    global player_proc
-    if shutil.which("mpv") and shutil.which("yt-dlp"):
-        stop_player()
-        player_proc = subprocess.Popen(
-            ["mpv", "--force-window=yes", f"--input-ipc-server={MPV_SOCK}",
-             "--ytdl-format=bv*[height<=720]+ba/b[height<=720]/best",
-             f"ytdl://ytsearch10:{query}"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        return
-    print("mpv / yt-dlp not installed; falling back to the browser (autoplay may be blocked)")
+_YT_VIDEO_ID_RE = re.compile(r'"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"|/watch\?v=([A-Za-z0-9_-]{11})')
+
+
+def resolve_youtube_watch_url(query, timeout=4.0):
+    """Resolve the top matching YouTube watch URL (https://www.youtube.com/watch?v=...)
+    from a query string. Returns None if lookup fails."""
+    cleaned = clean_query(normalize(query or "")) or (query or "").strip()
+    if not cleaned:
+        return None
+    search_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(cleaned)}"
     try:
-        import pywhatkit  # lazy import: it fails at import time if offline
-        pywhatkit.playonyt(query)
+        resp = requests.get(
+            search_url,
+            timeout=timeout,
+            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Firefox/128.0"},
+        )
+        if resp.status_code == 200 and resp.text:
+            m = _YT_VIDEO_ID_RE.search(resp.text)
+            if m:
+                vid = m.group(1) or m.group(2)
+                if vid:
+                    return f"https://www.youtube.com/watch?v={vid}"
     except Exception as e:
-        print(f"pywhatkit failed ({e}); falling back to a YouTube search")
-        open_url_browser(
-            f"https://www.youtube.com/results?search_query={urllib.parse.quote(query)}")
+        print(f"[YouTubeLookup] Watch URL lookup fallback ({e})")
+    return None
+
+
+def _trigger_browser_play_fallback(win_id=None, delay=1.8):
+    """After opening a watch URL, wait ~1.8s and ensure playback starts even on an
+    unconfigured browser session (without toggling/pausing if already playing)."""
+    if delay and delay > 0:
+        time.sleep(delay)
+
+    if shutil.which("playerctl"):
+        try:
+            st = subprocess.run(["playerctl", "status"], capture_output=True, text=True, timeout=2)
+            if st.returncode == 0 and st.stdout.strip().lower() == "playing":
+                return "already_playing"
+            pl = subprocess.run(["playerctl", "play"], capture_output=True, text=True, timeout=2)
+            if pl.returncode == 0:
+                return "playerctl_play"
+        except Exception:
+            pass
+
+    if os.environ.get("DISPLAY"):
+        if win_id and shutil.which("wmctrl"):
+            try:
+                subprocess.run(["wmctrl", "-ia", win_id], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+                time.sleep(0.12)
+            except Exception:
+                pass
+        if shutil.which("xdotool"):
+            for key_name in ("k", "XF86AudioPlay"):
+                try:
+                    r = subprocess.run(["xdotool", "key", key_name], capture_output=True, timeout=2)
+                    if r.returncode == 0:
+                        return f"xdotool_{key_name}"
+                except Exception:
+                    continue
+        if win_id:
+            try:
+                import pyautogui
+                pyautogui.press("k")
+                return "pyautogui_k"
+            except Exception:
+                pass
+    return None
+
+
+def play_on_youtube(query, new_tab=False):
+    """Resolve the top matching YouTube watch URL and open it in the dedicated single
+    'song' tab (or a new tab only if explicitly requested), with a delayed playback fallback."""
+    cleaned = clean_query(normalize(query or "")) or (query or "").strip()
+    if not cleaned:
+        return open_url_browser("https://www.youtube.com", slot="song", new_tab=new_tab)
+    search_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(cleaned)}"
+    if should_bypass_permission(title="OPEN_BROWSER_URL", detail=search_url):
+        network_permission._log_audit("FULL_ACCESS_AUTO_APPROVE", f"Action=OPEN_BROWSER_URL Dest={search_url}")
+    else:
+        allowed = network_permission.request_network_access(
+            action="OPEN_BROWSER_URL",
+            destination=search_url,
+            data_summary=f"YouTube search & playback: {cleaned}",
+            window=WINDOW,
+        )
+        if not allowed:
+            print(f"[OfflineSecurity] Blocked outbound YouTube playback: {search_url}")
+            return False
+    ensure_browser_autoplay()
+    target_url = resolve_youtube_watch_url(cleaned) or search_url
+    ok = open_url_in_slot("song", target_url, new_tab=new_tab)
+    if ok and "/watch?v=" in target_url:
+        win_id = _browser_tab_slots.get("song", {}).get("win_id")
+        threading.Thread(
+            target=_trigger_browser_play_fallback,
+            kwargs={"win_id": win_id, "delay": 1.8},
+            daemon=True,
+        ).start()
+    return ok
 
 
 # ------------------------------------------------------ installed apps ----
@@ -1228,12 +1743,14 @@ def get_app_index():
     return _app_index
 
 
-def find_app(spoken):
+def find_app(spoken, allow_fuzzy=True):
     index = get_app_index()
     keys = list(index)
     for cand in dict.fromkeys([ALIASES.get(spoken, spoken), spoken]):
         if cand in index:
             return index[cand]
+        if not allow_fuzzy:
+            continue
         words = cand.split()
         hits = [k for k in keys if all(w in k.split() for w in words)]
         if hits:
@@ -1432,22 +1949,103 @@ WEB_TARGETS = {"browser", "web", "internet", "online", "google", "chrome", "fire
                "www", "engine", "page", "site", "search"}
 SEARCH_VERBS = {"search", "google", "browse", "go"}
 
+_BROWSER_SEARCH_PREFIX_RE = re.compile(
+    r"^(?:open|launch|start|use)\s+(?:the\s+|a\s+)?(?:(?:web\s+)?browser|firefox|chrome|chromium|internet|(?:new|another|separate)\s+tab)\s+"
+    r"(?:(?:and\s+(?:then\s+)?)|to\s+)?(?:please\s+)?(?:search(?:\s+for)?|google|browse(?:\s+for)?|look\s+up|find)\s*(.*)$",
+    re.I,
+)
+_BROWSER_SITE_PREFIX_RE = re.compile(
+    r"^(?:open|launch|start|use)\s+(?:the\s+|a\s+)?(?:(?:web\s+)?browser|firefox|chrome|chromium|internet|(?:new|another|separate)\s+tab)\s+"
+    r"(?:(?:and\s+(?:then\s+)?)|to\s+)?(?:please\s+)?(?:open|go\s+to|visit|navigate\s+to|login\s+to|log\s+in\s+to|sign\s+in\s+to)\s+(.+)$",
+    re.I,
+)
+_LOGIN_SITE_PREFIX_RE = re.compile(
+    r"^(?:please\s+|can\s+you\s+|just\s+)?(?:login|log\s+in|sign\s+in|signin|go\s+to|visit|navigate\s+to)\s+(?:to\s+|in\s+|into\s+|on\s+)?(.+)$",
+    re.I,
+)
+_TRAILING_SEARCH_SITE_FILLER = {"in", "on", "from", "using", "with", "for", "the", "a", "an", "browser", "firefox", "chrome", "tab", "window"}
+
+
+def _site_open_message(canon, raw_text="", login_requested=False):
+    label = canon.upper() if canon in ("chatgpt", "x") else canon.title()
+    if canon == "chatgpt":
+        label = "ChatGPT"
+    elif canon == "youtube":
+        label = "YouTube"
+    elif canon == "github":
+        label = "GitHub"
+    elif canon == "gmail":
+        label = "Gmail"
+    has_login = login_requested or bool(re.search(r"\b(?:login|log\s+in|sign\s+in|signin|account)\b", raw_text or "", re.I))
+    if has_login:
+        return f"Opening the {label} login page in Firefox so you can sign in safely without storing passwords."
+    if canon in tool_registry.LOGIN_NOTE_SITES:
+        return f"Opening {label} in Firefox so you can sign in safely without storing passwords."
+    return f"Opening {label} in the browser."
+
+
+def _clean_browser_search_phrase(tail_text):
+    words = (tail_text or "").split()
+    while words and words[0] in {"for", "about", "the", "a", "on"}:
+        words.pop(0)
+    while words and words[-1] in _TRAILING_SEARCH_SITE_FILLER:
+        words.pop()
+    deduped = []
+    for w in words:
+        if not deduped or deduped[-1] != w:
+            deduped.append(w)
+    return " ".join(deduped)
+
 
 def handle_web_search(window, norm):
-    """'search silent hill on browser', 'google python lists' -> open a real web search.
-    Runs after the file search and the YouTube branch, so those keep priority."""
-    words = norm.split()
+    """Route web searches, 'open browser and search for <X>', and site/login navigations
+    to the reusable browser tab (unless user asks for a new tab)."""
+    new_tab = _wants_new_tab(norm)
+    stripped_norm = _MEDIA_FILLER_PHRASES_RE.sub(" ", norm or "")
+    words = stripped_norm.split()
     i = 0
     while i < len(words) and words[i] in LEAD_WORDS:
         i += 1
     rest = words[i:]
     if not rest:
         return False
+    joined_rest = " ".join(rest)
+
+    # 1) "open browser and search for <X>" / "open firefox and search <X>"
+    m_bs = _BROWSER_SEARCH_PREFIX_RE.match(joined_rest)
+    if m_bs:
+        query = _clean_browser_search_phrase(m_bs.group(1))
+        if not query:
+            respond(window, "What should I search for in Firefox?", "Listening...")
+            return True
+        respond(window, f"Searching the web for {query}.", "Browsing...")
+        return open_url_browser(
+            f"https://www.google.com/search?q={urllib.parse.quote(query)}",
+            slot="search",
+            new_tab=new_tab,
+        )
+
+    # 2) "open browser and open chatgpt" / "open firefox and login to gmail"
+    m_site = _BROWSER_SITE_PREFIX_RE.match(joined_rest) or _LOGIN_SITE_PREFIX_RE.match(joined_rest)
+    if m_site:
+        target = m_site.group(1).strip()
+        resolved = tool_registry.resolve_site_alias(target, custom_sites=SITES)
+        if resolved:
+            canon, url = resolved
+            respond(window, _site_open_message(canon, raw_text=norm, login_requested=("login" in joined_rest or "sign in" in joined_rest)), "Browsing...")
+            return open_url_browser(url, slot="search", new_tab=new_tab)
+
     verb = rest[0]
     if verb == "look" and len(rest) > 1 and rest[1] == "up":
         rest = rest[2:]
     elif verb in SEARCH_VERBS:
         rest = rest[1:]
+    elif len(rest) >= 2 and rest[0] == "web" and rest[1] == "search":
+        rest = rest[2:]
+    elif len(rest) >= 2 and rest[-1] in {"thedu", "pannu", "pannunga"} and rest[-2] in (SEARCH_VERBS | {"thedu"}):
+        rest = rest[:-2]
+    elif rest[-1] == "thedu":
+        rest = rest[:-1]
     else:
         return False
     qwords = [w for w in rest if w not in WEB_TARGETS and w not in FILLER_WORDS]
@@ -1459,15 +2057,138 @@ def handle_web_search(window, norm):
         return True
     respond(window, f"Searching the web for {query}.", "Browsing...")
     return open_url_browser(
-        f"https://www.google.com/search?q={urllib.parse.quote(query)}")
+        f"https://www.google.com/search?q={urllib.parse.quote(query)}",
+        slot="search",
+        new_tab=new_tab,
+    )
     # (returns True on success; on failure it has already spoken an error via
     # webbrowser/webbrowser fallback, so the call site doesn't need another branch)
 
 
+_MOVIE_RELEASE_TERMS = {
+    "movie", "movies", "film", "films", "cinema", "padam", "padangal",
+    "theatre", "theatres", "theater", "theaters", "release", "released",
+    "releases", "showtime", "showtimes", "oditu", "oduthu", "aayirukku", "aagirukku",
+}
+_TANGLISH_MOVIE_TERMS = {"padam", "padangal", "oditu", "oduthu", "aayirukku", "aagirukku"}
+_LIVE_TIME_TERMS = {
+    "ippo", "ippothu", "innaiku", "iniki", "now", "today", "todays",
+    "current", "currently", "recent", "recently", "latest", "new", "running",
+    "trending", "live", "upcoming", "tonight", "weekend",
+}
+_LIVE_YEAR_RE = re.compile(r"\b20(?:2[4-9]|3[0-9])\b")
+_LIVE_INFO_CUE_RE = re.compile(
+    r"\b(?:what|which|who|when|any|enna|ippo|innaiku|latest|current|currently|today|running|released|releases|release|trending|news|score)\b",
+    re.I,
+)
+_MOVIE_QUERY_STOPWORDS = {
+    "what", "which", "are", "is", "the", "a", "an", "in", "on", "at", "for", "of",
+    "la", "da", "di", "ippo", "ippothu", "innaiku", "iniki", "enna", "padam",
+    "padangal", "oditu", "oduthu", "irukku", "aayirukku", "aagirukku", "sollu",
+    "sollunga", "pannu", "running", "now", "right", "today", "todays", "current",
+    "currently", "new", "latest", "release", "released", "releases", "theatre",
+    "theatres", "theater", "theaters", "movie", "movies", "film", "films", "cinema",
+    "tell", "me", "about", "please", "hey", "jarvis", "bro", "machan",
+}
+
+
+def build_live_info_search_query(raw_text, norm_text=None):
+    """Detect current/today's release queries, movies running in theatres right now,
+    or live current-year info (English or Tanglish) and return a clean search query."""
+    norm = norm_text if norm_text is not None else normalize(raw_text or "")
+    if not norm:
+        return None
+    words = norm.split()
+    tokens = set(words)
+    now = datetime.datetime.now()
+    curr_year = str(now.year)
+    month_year = f"{now:%B %Y}"
+
+    has_movie_term = bool(tokens & _MOVIE_RELEASE_TERMS)
+    has_live_cue = bool((tokens & _LIVE_TIME_TERMS) or _LIVE_YEAR_RE.search(norm) or "right now" in norm or "this week" in norm)
+
+    if has_movie_term and has_live_cue:
+        extras = [w for w in words if w not in _MOVIE_QUERY_STOPWORDS and not _LIVE_YEAR_RE.match(w)]
+        if (tokens & _TANGLISH_MOVIE_TERMS) and not extras:
+            extras = ["Tamil"]
+        elif "tamil" in tokens and "tamil" not in [e.lower() for e in extras]:
+            extras.insert(0, "Tamil")
+        prefix = " ".join(extras).strip()
+        base = f"{prefix} new movies running in theatres {month_year}".strip() if prefix else f"new movies running in theatres {month_year}"
+        return " ".join(base.split())
+
+    mentions_live_year = curr_year in tokens or bool(_LIVE_YEAR_RE.search(norm))
+    mentions_live_topic = (
+        ("news" in tokens or "score" in tokens or "trending" in tokens or "price" in tokens or "weather" in tokens or "releases" in tokens)
+        and has_live_cue
+    )
+    if (mentions_live_year or mentions_live_topic) and _LIVE_INFO_CUE_RE.search(norm):
+        cleaned = " ".join(
+            w for w in words
+            if w not in {"hey", "jarvis", "please", "tell", "me", "sollu", "sollunga", "ippo", "innaiku"}
+        ).strip()
+        if curr_year not in cleaned:
+            cleaned = f"{cleaned} {curr_year}".strip()
+        return cleaned
+
+    return None
+
+
+def handle_live_info_lookup(window, command, norm):
+    """Route current/today's releases, theatrical movie queries, and live year questions
+    (English or Tanglish) to live web search / reusable Firefox search tab instead of hallucinating."""
+    if fast_reply(norm):
+        return False
+    search_query = build_live_info_search_query(command, norm)
+    if not search_query:
+        return False
+
+    new_tab = _wants_new_tab(command)
+    search_url = f"https://www.google.com/search?q={urllib.parse.quote(search_query)}"
+    is_online = (access_level() == "FULL") or (not network_permission.is_offline_mode())
+
+    if is_online:
+        tool_res = tool_registry.execute_tool(
+            "jarvis",
+            "web_search_permission",
+            {"query": search_query},
+            confirm_cb=_ui_confirm_cb,
+        )
+        if tool_res.get("status") == "success":
+            summary = (tool_res.get("answer") or tool_res.get("abstract") or "").strip()
+            if summary:
+                msg = summary if len(summary) <= 280 else summary[:277].rstrip() + "..."
+                respond(window, msg, "Standby")
+                return True
+            respond(
+                window,
+                f"Opening live {datetime.datetime.now().year} search results for {search_query} in Firefox.",
+                "Browsing...",
+            )
+            open_url_browser(tool_res.get("open_browser_url") or search_url, slot="search", new_tab=new_tab)
+            return True
+
+    if open_url_browser(search_url, slot="search", new_tab=new_tab):
+        respond(
+            window,
+            f"Opening {datetime.datetime.now().year} search results for {search_query} in Firefox.",
+            "Browsing...",
+        )
+        return True
+
+    respond(
+        window,
+        f"I cannot verify current {datetime.datetime.now().year} releases while offline, so I won't guess.",
+        "Standby",
+    )
+    return True
+
+
 # -------------------------------------------------------- command router ----
 def handle_app_command(window, norm):
-    """Returns True if the sentence was an app command and has been handled;
+    """Returns True if the sentence was an app/website command and has been handled;
     False to let it fall through to the chat model."""
+    new_tab = _wants_new_tab(norm)
     cmd = parse_app_command(norm)
     if not cmd:
         return False
@@ -1476,16 +2197,32 @@ def handle_app_command(window, norm):
         respond(window, f"Which application should I {kind}?", "Listening...")
         return True
 
-    entry = find_app(name)
+    exact_entry = find_app(name, allow_fuzzy=False)
 
     # ---- OPEN ----
     if kind == "open":
-        if entry:
-            respond(window, f"Opening {entry['name']}, sir.", "Launching App...")
-            launch_app(entry)
+        if exact_entry:
+            respond(window, f"Opening {exact_entry['name']}.", "Launching App...")
+            launch_app(exact_entry)
             return True
-        if open_site_by_name(name):
-            respond(window, f"Opening {name}.", "Browsing...")
+        resolved_site = tool_registry.resolve_site_alias(name, custom_sites=SITES)
+        if resolved_site:
+            canon, url = resolved_site
+            respond(window, _site_open_message(canon, raw_text=norm), "Browsing...")
+            open_url_browser(url, slot="search", new_tab=new_tab)
+            return True
+        fuzzy_entry = find_app(name, allow_fuzzy=True)
+        if fuzzy_entry:
+            respond(window, f"Opening {fuzzy_entry['name']}.", "Launching App...")
+            launch_app(fuzzy_entry)
+            return True
+        if open_site_by_name(name, slot="search", new_tab=new_tab):
+            respond(window, f"Opening {name} in Firefox.", "Browsing...")
+            return True
+        if re.search(r"\b(?:website|site|webpage|web\s+page|page)\b", norm or "", re.I):
+            q = _clean_browser_search_phrase(re.sub(r"\b(?:website|site|webpage|web\s+page|page)\b", " ", name, flags=re.I)) or name
+            respond(window, f"Searching the web for {q} in Firefox.", "Browsing...")
+            open_url_browser(f"https://www.google.com/search?q={urllib.parse.quote(q)}", slot="search", new_tab=new_tab)
             return True
         if len(name.split()) <= 2:   # short -> clearly a command, tell the user
             respond(window, f"I couldn't find an application called {name}.", "App Not Found")
@@ -1494,6 +2231,7 @@ def handle_app_command(window, norm):
 
     # ---- CLOSE ----
     if kind == "close":
+        entry = exact_entry or find_app(name, allow_fuzzy=True)
         if entry:
             if close_app(entry):
                 respond(window, f"Closed {entry['name']}.", "Standby")
@@ -1722,50 +2460,141 @@ QUESTION_WORDS = {"what", "whats", "how", "why", "when", "who", "where", "which"
                   "do", "did", "are"}
 
 
+_NON_MEDIA_PLAY_NOUNS = {"game", "games", "chess", "poker", "cards", "guitar", "piano", "drums", "violin", "football", "cricket", "soccer", "basketball", "tennis", "role", "part"}
+_PLAY_CLAUSE_RE = re.compile(
+    r"(?:^|(?:[,.;!?]|actually|no|sorry|wait|not\s+\S+)\s+)(?:hey\s+jarvis[, ]+|please\s+|just\s+|can\s+you\s+|i\s+said\s+|i\s+meant\s+)*(?:please\s+)?play\s+(.+)$",
+    re.I,
+)
+
+
 def wants_play(norm):
-    """'open the youtube and play tamil songs' -> True.
+    """'open the youtube and play tamil songs', 'minnale paattu podu', 'its minnale play minnale' -> True.
     'how do I play the guitar' / 'what song should I play' -> False (that's a question)."""
     words = norm.split()
-    if "play" not in words or words[0] in QUESTION_WORDS:
+    if not words:
         return False
-    return "play" in words[:5] or bool({"youtube", "song", "songs", "video", "videos", "music"} & set(words))
+    tokens = set(words)
+    if "podu" in tokens and bool((tokens & (_TANGLISH_SONG_WORDS | {"song", "songs", "music", "video", "youtube"})) or len(words) >= 2):
+        return True
+    if "play" not in tokens:
+        return False
+    if words[0] in QUESTION_WORDS and "song" not in tokens and "music" not in tokens and "youtube" not in tokens:
+        return False
+    if tokens & _NON_MEDIA_PLAY_NOUNS and not (tokens & ({"song", "songs", "music", "video", "videos", "youtube"} | _TANGLISH_SONG_WORDS)):
+        return False
+    media_hint = bool(({"youtube", "song", "songs", "video", "videos", "music"} | _TANGLISH_SONG_WORDS) & tokens)
+    return "play" in words[:8] or media_hint
+
+
+def _extract_play_query(raw, norm):
+    """Extract the target song/title cleanly, honoring correction clauses like
+    'it's Minnale, play Minnale', 'not X, it's Y', or 'actually it's Y'."""
+    m = _PLAY_CLAUSE_RE.search(raw or "")
+    if m:
+        cleaned_tail = _strip_correction_noise(m.group(1))
+        clause = clean_query(normalize(cleaned_tail))
+        if clause and clause not in {"song", "songs", "music", "video", "track"}:
+            return clause
+    stripped_raw = _strip_correction_noise(raw or "")
+    return clean_query(normalize(stripped_raw) or norm)
+
+
+_URL_IN_CMD_RE = re.compile(r"(https?://\S+)", re.I)
+_STREAMING_SEARCH_URLS = {
+    "spotify": "https://open.spotify.com/search/{q}",
+    "youtube music": "https://music.youtube.com/search?q={q}",
+    "soundcloud": "https://soundcloud.com/search?q={q}",
+    "jiosaavn": "https://www.jiosaavn.com/search/{q}",
+    "gaana": "https://gaana.com/search/{q}",
+    "twitch": "https://www.twitch.tv/search?term={q}",
+}
+
+
+def fast_path_media_intent(command):
+    """Immediate deterministic parser for direct media/play/YouTube/streaming requests
+    (including Tanglish like 'Minnale paattu podu') with reusable song/search tab flags."""
+    raw = (command or "").strip()
+    new_tab = _wants_new_tab(raw)
+    url_m = _URL_IN_CMD_RE.search(raw)
+    if url_m:
+        return {"intent": "open_url", "url": url_m.group(1).rstrip(".,!?;:"), "query": "", "new_tab": new_tab}
+
+    norm = normalize(raw)
+    if not norm:
+        return None
+    words = norm.split()
+    tokens = set(words)
+
+    if {"stop", "close", "quit", "niruthu"} & tokens and tokens & ({"music", "song", "songs", "video", "videos", "player"} | _TANGLISH_SONG_WORDS):
+        return {"intent": "stop_media", "query": ""}
+
+    media_action = parse_media_command(norm)
+    if media_action and media_action != "play":
+        return {"intent": "media_control", "action": media_action, "query": ""}
+
+    # Streaming service search/launch (Spotify, YouTube Music, SoundCloud, JioSaavn, Gaana, Twitch)
+    for service, tpl in _STREAMING_SEARCH_URLS.items():
+        if service in norm and ({"play", "search", "open", "listen", "stream", "podu", "pannu"} & tokens):
+            q = clean_query(norm.replace(service, " "))
+            if q and ({"play", "search", "listen", "podu"} & tokens):
+                return {"intent": "open_url", "url": tpl.format(q=urllib.parse.quote(q)), "query": q, "service": service, "slot": "song", "new_tab": new_tab}
+            return {"intent": "open_streaming_app", "service": service, "query": "", "new_tab": new_tab}
+
+    if wants_play(norm) or _PLAY_CLAUSE_RE.search(raw):
+        return {"intent": "play_youtube", "query": _extract_play_query(raw, norm), "new_tab": new_tab}
+
+    if media_action == "play":
+        return {"intent": "media_control", "action": "play", "query": ""}
+
+    if "youtube" in tokens and ({"open", "search", "launch", "find", "thedu", "pannu"} & tokens):
+        return {"intent": "search_youtube", "query": clean_query(norm), "new_tab": new_tab}
+
+    return None
 
 
 SENTENCE_END = re.compile(r"(.+?[.!?\u2026])\s+", re.S)
 
 FAST_REPLIES = {
-    "hello": "Hello, sir. How can I help?",
+    "hello": "Hey! How can I help?",
     "hi": "Hi there. What can I do for you?",
     "hey": "Hey. Ready when you are.",
-    "greetings": "Greetings, sir. Standing by.",
-    "good morning": "Good morning. A fresh start, sir.",
-    "good afternoon": "Good afternoon. How may I assist?",
+    "greetings": "Hey there. Standing by.",
+    "good morning": "Good morning! Ready for a fresh start.",
+    "good afternoon": "Good afternoon. How can I help?",
     "good evening": "Good evening. What's on the agenda?",
-    "good night": "Good night, sir. Rest well.",
-    "thanks": "Always a pleasure, sir.",
-    "thank you": "You're most welcome, sir.",
-    "thank you jarvis": "Anytime, sir.",
-    "thanks jarvis": "At your service.",
-    "ok": "Understood.",
-    "okay": "Very well.",
+    "good night": "Good night. Rest well.",
+    "thanks": "Always happy to help.",
+    "thank you": "You're very welcome.",
+    "thank you jarvis": "Anytime.",
+    "thanks jarvis": "Anytime, glad to help.",
+    "ok": "Got it.",
+    "okay": "Sounds good.",
     "alright": "Consider it done.",
-    "yes": "Affirmative.",
+    "yes": "Got it.",
     "no": "Understood.",
     "nice": "Glad you think so.",
     "cool": "Indeed.",
-    "wow": "Impressive, isn't it?",
-    "sorry": "No need, sir.",
+    "wow": "Pretty neat, right?",
+    "sorry": "No worries at all.",
     "bye": "Standing by. Say Hey Jarvis when you need me.",
-    "goodbye": "Until next time, sir.",
-    "good jarvis": "Thank you, sir. Back to work.",
-    "well done": "Thank you, sir. Ready for the next one.",
-    "good job": "Appreciate that, sir.",
-    "who are you": "I am JARVIS, your personal AI assistant.",
+    "goodbye": "Catch you later.",
+    "good jarvis": "Thanks! Always ready when you are.",
+    "well done": "Thanks! Ready for the next one.",
+    "good job": "Appreciate that!",
+    "who are you": "I am JARVIS, your personal AI companion.",
     "what are you": "I'm JARVIS, your desktop companion. I can open apps, play media, change settings, and answer questions.",
     "whats your name": "My name is JARVIS.",
     "your name": "I'm JARVIS.",
-    "how are you": "Running at peak efficiency, sir. And you?",
-    "how do you do": "Functioning flawlessly. Thank you for asking.",
+    "how are you": "Doing great and running smoothly. How about you?",
+    "how do you do": "Doing great. Thanks for asking.",
+    # Tanglish instant conversational replies
+    "vanakkam": "Vanakkam! Epdi irukkeenga? Enna help venum sollu.",
+    "epdi irukka": "Nalla irukken! Nee epdi irukka? Enna pannalam?",
+    "eppadi irukka": "Nalla irukken! Nee epdi irukka?",
+    "enna panra": "Ready ah wait pannitu irukken, sollu enna pannanum?",
+    "nalla irukken": "Super, kettathula romba sandhosham!",
+    "nandri": "Parava illa, anytime sollu!",
+    "romba nandri": "Always welcome! Vera enna help venum?",
     # Time/date entries are lambdas so they return the CURRENT time on every call,
     # not the time when the module was first imported.
     "what time is it": lambda: f"It's currently {datetime.datetime.now():%H:%M}.",
@@ -1797,24 +2626,34 @@ def fast_reply(norm):
 
 
 def chat_streaming(window, *, fast_mode=False):
-    """Stream the reply from Ollama; the text grows live in the GUI and each
-    finished sentence is spoken immediately instead of waiting for the whole answer."""
-    full, buf, speaking = "", "", False
+    """Stream the reply from Ollama; text grows live in the GUI and each finished
+    sentence is queued to voice_manager.SpeechStreamer for immediate playback."""
+    full, speaking = "", False
+    guard = ollama_service.compute_resource_guardrails()
     base = 140
-    num_predict = personality_tokens(base, fast_mode)
+    num_predict = min(personality_tokens(base, fast_mode), guard["max_predict"])
     timeout = 22 if fast_mode else 45
-    # lower temperature = steadier, more reliable answers (benchmarked: default
-    # num_ctx stays — shrinking it makes first-token latency worse, not better)
     temp = 0.5 if fast_mode else (0.7 if current_personality() == "buddy" else 0.6)
+    streamer = voice_manager.SpeechStreamer(
+        persona_id="jarvis",
+        voice_id=current_voice(),
+        wav_path=TTS_WAV,
+    )
     try:
         with requests.post(
             OLLAMA_URL,
-            json={"model": OLLAMA_MODEL, "messages": chat_memory, "stream": True,
-                  "keep_alive": "30m",
-                  "options": {"num_predict": num_predict, "temperature": temp}},
+            json={
+                "model": OLLAMA_MODEL,
+                "messages": chat_memory,
+                "stream": True,
+                "keep_alive": guard["keep_alive"],
+                "options": {"num_predict": num_predict, "temperature": temp, "num_ctx": guard["num_ctx"]},
+            },
             stream=True, timeout=timeout,
         ) as resp:
             for line in resp.iter_lines():
+                if streamer.interrupted:
+                    break
                 if not line:
                     continue
                 data = json.loads(line)
@@ -1823,26 +2662,23 @@ def chat_streaming(window, *, fast_mode=False):
                 piece = data.get("message", {}).get("content", "")
                 if piece:
                     full += piece
-                    buf += piece
                     ui_stream(window, full.strip())
                     if not speaking:
                         ui_status(window, "Speaking...")
                         speaking = True
-                    while True:
-                        m = SENTENCE_END.match(buf)
-                        if not m:
-                            break
-                        speak(m.group(1))
-                        buf = buf[m.end():]
-                        if fast_mode and len(full) > 80:
-                            break
+                    streamer.feed(piece)
                 if data.get("done") or (fast_mode and len(full) > 140):
                     break
-        if buf.strip() and not (fast_mode and len(full) > 140):
-            speak(buf)
+        if not streamer.interrupted:
+            streamer.flush()
+            streamer.wait()
+            if not streamer.interrupted and full.strip():
+                time.sleep(TTS_COOLDOWN)
         print(f"JARVIS: {full.strip()}")
         return full.strip()
     finally:
+        if not streamer.interrupted:
+            streamer.flush()
         ui_stream_end(window)
 
 
@@ -1994,7 +2830,12 @@ def mem_recent_turns(n=6):
 
 
 def build_system_prompt():
-    parts = [base_prompt_text(), f"Current date and time: {datetime.datetime.now():%A %d %B %Y, %H:%M}."]
+    now = datetime.datetime.now()
+    parts = [
+        base_prompt_text(),
+        f"Current date and time: {now:%A %d %B %Y, %H:%M} (current year {now.year}). "
+        f"Always use {now.year} as the current year and never guess or invent unverified current releases or news.",
+    ]
     facts = mem_facts()
     if facts:
         parts.append("Things the user asked you to remember: " + "; ".join(facts[-15:]) + ".")
@@ -2255,7 +3096,7 @@ def handle_personality_command(window, norm):
     if mode == "buddy":
         respond(window, msg + " Now let's chat — what's up?", "Standby")
     else:
-        respond(window, msg + " Back to work, sir.", "Standby")
+        respond(window, msg + " Ready when you are.", "Standby")
     return True
 
 
@@ -2327,6 +3168,7 @@ def load_perms():
 
 def save_perms(p):
     _write_json(PERMS_PATH, p)
+    network_permission.set_offline_lock(not bool(p.get("shell", False)))
     push_access()
 
 
@@ -2356,18 +3198,128 @@ def path_ok(path):
     return any(rp == root or rp.startswith(root.rstrip(os.sep) + os.sep) for root in load_perms()["folders"])
 
 
-def ask_permission(window, title, detail, timeout=45):
-    """Shows Allow / Deny on screen. Only a click counts - never a spoken 'yes', which noise or a video could fake."""
+_session_action_approvals = set()
+_session_action_lock = threading.RLock()
+
+
+def is_action_session_approved(session_key):
+    if not session_key:
+        return False
+    with _session_action_lock:
+        return session_key in _session_action_approvals
+
+
+def grant_action_session_approval(session_key):
+    if not session_key:
+        return
+    with _session_action_lock:
+        _session_action_approvals.add(session_key)
+
+
+def clear_action_session_approvals():
+    with _session_action_lock:
+        _session_action_approvals.clear()
+
+
+_SENSITIVE_TARGET_RE = re.compile(
+    r"(\.ssh|\.gnupg|\.mozilla|\.config/google-chrome|/etc/|/usr/|/bin/|/sbin/|/boot/|/lib/|/var/|/root/|/dev/|/proc/|/sys/|erase jarvis memory)",
+    re.I,
+)
+
+
+def is_sensitive_action(title="", detail="", command="", risk=None, path=""):
+    """Return True if an action targets protected/sensitive paths or is system-risky/blocked."""
+    cmd = (command or "").strip()
+    if cmd and any(re.search(p, cmd, re.I) for p in BLOCKED_COMMANDS):
+        return True
+    tier = (risk or {}).get("tier")
+    if tier in ("blocked", "system_risky") or (risk or {}).get("requires_privilege"):
+        return True
+    blob = " ".join(str(x) for x in (title, detail, cmd, path) if x)
+    return bool(_SENSITIVE_TARGET_RE.search(blob))
+
+
+def should_bypass_permission(title="", detail="", command="", risk=None, path=""):
+    """Bypass repetitive permission popups in FULL access mode for normal actions/commands/media,
+    while still prompting for partial/locked access or sensitive/protected operations."""
+    if access_level() != "FULL":
+        return False
+    return not is_sensitive_action(title=title, detail=detail, command=command, risk=risk, path=path)
+
+
+def ask_permission(window, title, detail, timeout=45, session_key=None, force_prompt=False):
+    """Shows Allow / Allow for Session / Deny on screen. Skips popup for normal actions in FULL mode."""
+    if not force_prompt and should_bypass_permission(title=title, detail=detail):
+        network_permission._log_audit("FULL_ACCESS_AUTO_APPROVE", f"Title={title}")
+        return True
+    key = session_key or f"perm::{title}::{detail}"
+    if is_action_session_approved(key):
+        return True
     req_id = str(time.time_ns())
     ev = threading.Event()
-    _perm_pending[req_id] = {"event": ev, "allowed": False}
-    ui_eval(f"showPermission({json.dumps(req_id)}, {json.dumps(title)}, {json.dumps(detail)});")
+    _perm_pending[req_id] = {
+        "event": ev,
+        "allowed": False,
+        "edited": None,
+        "remember_session": False,
+    }
+    ui_eval(f"showPermission({json.dumps(req_id)}, {json.dumps(title)}, {json.dumps(detail)}, null, true);")
     ui_status(window, "Awaiting permission...")
     speak("I need your permission. Please confirm on the screen.")
     ev.wait(timeout)
-    allowed = _perm_pending.pop(req_id, {}).get("allowed", False)
+    entry = _perm_pending.pop(req_id, {})
     ui_eval("hidePermission();")
+    allowed = bool(entry.get("allowed", False))
+    if allowed and entry.get("remember_session"):
+        grant_action_session_approval(key)
     return allowed
+
+
+def ask_command_permission(window, title, detail, initial_command="", timeout=45, session_key=None, risk=None):
+    """Shows Allow / Allow for Session / Deny with an editable command preview.
+    Skips popup in FULL access mode for normal non-sensitive commands."""
+    cmd_risk = risk if risk is not None else tool_registry.classify_command_risk(initial_command)
+    if initial_command and should_bypass_permission(title=title, detail=detail, command=initial_command, risk=cmd_risk):
+        network_permission._log_audit("FULL_ACCESS_AUTO_APPROVE", f"Cmd={initial_command}")
+        return True, initial_command
+    cmd_key = session_key or f"cmd::{title}::{(initial_command or '').strip()}"
+    if initial_command and is_action_session_approved(cmd_key):
+        return True, initial_command
+    req_id = str(time.time_ns())
+    ev = threading.Event()
+    _perm_pending[req_id] = {
+        "event": ev,
+        "allowed": False,
+        "edited": initial_command,
+        "remember_session": False,
+    }
+    ui_eval(
+        f"showPermission({json.dumps(req_id)}, {json.dumps(title)}, {json.dumps(detail)}, {json.dumps(initial_command)}, true);"
+    )
+    ui_status(window, "Awaiting permission...")
+    speak("Please check the command on screen and click Allow to run it.")
+    ev.wait(timeout)
+    entry = _perm_pending.pop(req_id, {})
+    ui_eval("hidePermission();")
+    allowed = bool(entry.get("allowed", False))
+    edited = entry.get("edited")
+    final_cmd = edited.strip() if isinstance(edited, str) and edited.strip() else initial_command
+    if allowed and entry.get("remember_session"):
+        grant_action_session_approval(f"cmd::{title}::{final_cmd}")
+    return allowed, final_cmd
+
+
+def _ui_confirm_cb(title, detail, risk):
+    """Shared confirmation bridge for tool_registry supporting FULL bypass and editable previews."""
+    editable = (risk or {}).get("editable_command")
+    if should_bypass_permission(title=title, detail=detail, command=editable or "", risk=risk):
+        network_permission._log_audit("FULL_ACCESS_AUTO_APPROVE", f"ToolTitle={title}")
+        return (True, editable) if editable else True
+    if WINDOW is None:
+        return False
+    if editable:
+        return ask_command_permission(WINDOW, title, detail, initial_command=editable, risk=risk)
+    return ask_permission(WINDOW, title, detail)
 
 
 def handle_access_command(window, norm):
@@ -2445,7 +3397,7 @@ def handle_access_command(window, norm):
         else:
             title = "GRANT FILE ACCESS?"
             detail = "JARVIS will be able to find, list and open files in:\n" + "\n".join(folders)
-        if ask_permission(window, title, detail):
+        if ask_permission(window, title, detail, force_prompt=True):
             p = load_perms()
             p["folders"] = list(dict.fromkeys(p["folders"] + folders))
             p["shell"] = p["shell"] or full
@@ -2587,8 +3539,13 @@ def handle_shell_command(window, command):
         respond(window, "I won't run that. It's on my blocked list: sudo, disk formatting, shutdown, or deleting system files.",
                 "Standby")
         return True
-    if not ask_permission(window, "RUN THIS COMMAND?", cmd):
+    allowed, cmd = ask_command_permission(window, "RUN THIS COMMAND?", "Edit below if misheard, then click Allow.", initial_command=cmd)
+    if not allowed:
         respond(window, "Okay, I didn't run it.", "Standby")
+        return True
+    if any(re.search(p, cmd, re.I) for p in BLOCKED_COMMANDS):
+        respond(window, "I won't run that. It's on my blocked list: sudo, disk formatting, shutdown, or deleting system files.",
+                "Standby")
         return True
     ui_status(window, "Working...")
     try:
@@ -2621,17 +3578,21 @@ class Api:
             return
         threading.Thread(target=_cycle_access_worker, args=(WINDOW,), daemon=True).start()
 
-    def permission_response(self, req_id, allowed):
-        if network_permission.resolve_permission_request(req_id, allowed):
+    def permission_response(self, req_id, allowed, edited_value=None, remember_session=False):
+        if network_permission.resolve_permission_request(req_id, allowed, remember_session=bool(remember_session)):
             return
         item = _perm_pending.get(req_id)
         if item:
             item["allowed"] = bool(allowed)
+            item["remember_session"] = bool(allowed and remember_session)
+            if edited_value is not None:
+                item["edited"] = edited_value
             item["event"].set()
 
     def submit_text(self, text):
         text = (text or "").strip()
         if text and WINDOW is not None:
+            voice_manager.stop_speech()
             def _run_text():
                 process_command(text, WINDOW)
                 ui_status(WINDOW, "Standby")
@@ -2651,11 +3612,15 @@ class Api:
         text = (text or "").strip()
         if not text:
             return
+        voice_manager.stop_speech()
         def _run_persona():
             pid = persona_id.lower().strip()
-            reply = ollama_service.generate_chat(pid, text)
+            outcome = ollama_service.respond_with_tools(pid, text, confirm_cb=_ui_confirm_cb)
+            reply = outcome.get("reply") or ""
             if WINDOW is not None:
                 try:
+                    if outcome.get("tool_result"):
+                        WINDOW.evaluate_js(f"if (typeof receiveToolResult === 'function') receiveToolResult({json.dumps(outcome.get('tool'))}, {json.dumps(outcome.get('tool_result'))});")
                     WINDOW.evaluate_js(f"if (typeof receivePersonaResponse === 'function') receivePersonaResponse({json.dumps(reply)});")
                 except Exception as e:
                     print(f"Persona response JS error: {e}")
@@ -2664,7 +3629,7 @@ class Api:
 
     def execute_tool(self, persona_id, tool_name, args=None):
         def _run_tool():
-            res = tool_registry.execute_tool(persona_id, tool_name, args or {})
+            res = tool_registry.execute_tool(persona_id, tool_name, args or {}, confirm_cb=_ui_confirm_cb)
             if WINDOW is not None:
                 try:
                     WINDOW.evaluate_js(f"if (typeof receiveToolResult === 'function') receiveToolResult({json.dumps(tool_name)}, {json.dumps(res)});")
@@ -2675,13 +3640,14 @@ class Api:
 
 def switch_persona_handler(persona_id):
     """Switch active persona, load its dedicated UI, and configure voice profile."""
+    voice_manager.stop_speech()
     p = persona_manager.set_active_persona(persona_id)
     print(f"[Platform] Switched active persona to: {p.name} ({p.id})")
     if WINDOW is not None:
         if p.id == "jarvis":
             WINDOW.load_html(HTML_GUI)
             ui_init(WINDOW)
-            respond(WINDOW, "JARVIS systems restored and ready, sir.", "Standby")
+            respond(WINDOW, "JARVIS systems restored and ready.", "Standby")
         else:
             tpl_path = os.path.join(JARVIS_DIR_ABS, "ui", f"persona_{p.id}.html")
             if os.path.exists(tpl_path):
@@ -2711,7 +3677,7 @@ def _cycle_access_worker(window):
         detail = (f"JARVIS will be able to use any visible file in {HOME}, and run terminal commands you approve.\n\n"
                   "Hidden folders (.ssh, .gnupg, browser profiles), sudo, disk formatting, shutdown and deleting "
                   "system files stay blocked.")
-        if ask_permission(window, title, detail):
+        if ask_permission(window, title, detail, force_prompt=True):
             p = load_perms()
             p["folders"] = list(dict.fromkeys(p["folders"] + [HOME]))
             p["shell"] = True
@@ -2736,6 +3702,7 @@ def ui_init(window):
     if p in PERSONALITY_MODES:
         set_personality(p, persist=False)
     refresh_system_prompt()
+    network_permission.set_offline_lock(access_level() != "FULL")
     push_access()
     push_memory()
 
@@ -2765,11 +3732,16 @@ _COMMAND_STARTERS = {
 }
 
 
+_BROWSER_OPENER_RE = re.compile(
+    r"^(?:(?:hey|jarvis|please|can|you|just)\s+)*(?:open|launch|start|use)\s+(?:the\s+|a\s+)?(?:(?:web\s+)?browser|firefox|chrome|chromium|youtube|internet|(?:new|another|separate)\s+tab)$",
+    re.I,
+)
+_BROWSER_FOLLOWUP_VERBS = {"search", "google", "browse", "find", "go", "open", "play", "login", "log", "sign"}
+
+
 def _split_compound_command(command):
-    """'Open Firefox and type Hello World' → ['Open Firefox', 'type Hello World'].
-    Only splits when the second part starts with a known command verb so we
-    don't break normal sentences that happen to contain 'and'.
-    """
+    """'Open Firefox and type Hello World' -> ['Open Firefox', 'type Hello World'].
+    Keeps 'open browser and search for X' / 'open youtube and play X' together as one browser command."""
     matches = list(_COMPOUND_SPLITTERS.finditer(command.strip()))
     if not matches:
         return [command]
@@ -2780,6 +3752,8 @@ def _split_compound_command(command):
         part = command[last_end:match.start()].strip()
         next_part = command[match.end():].strip()
         first_word = normalize(next_part).split()[0] if next_part else ""
+        if _BROWSER_OPENER_RE.match(normalize(part)) and first_word in _BROWSER_FOLLOWUP_VERBS:
+            continue
         
         if first_word in _COMMAND_STARTERS:
             # We split here
@@ -2793,7 +3767,7 @@ def _split_compound_command(command):
 
 def handle_hey_jarvis(window, norm):
     if norm in ["hey jarvis", "hello jarvis", "hi jarvis", "jarvis", "jarvis you there", "are you there jarvis", "hey"]:
-        msg = "I'm here, buddy. What's up?" if current_personality() == "buddy" else "Yes, sir. I am online and ready."
+        msg = "I'm here, buddy. What's up?" if current_personality() == "buddy" else "Yes, I'm online and ready."
         respond(window, msg, "Standby")
         chat_memory.append({"role": "user", "content": norm})
         chat_memory.append({"role": "assistant", "content": msg})
@@ -2823,7 +3797,7 @@ def _process_command(command, window):
 
     # −1) Shut JARVIS down entirely
     if _is_jarvis_exit(norm):
-        respond(window, "Shutting down. Goodbye, sir.", "Offline")
+        respond(window, "Shutting down. Goodbye.", "Offline")
         time.sleep(1.2)
         import os as _os
         _os._exit(0)
@@ -2872,9 +3846,81 @@ def _process_command(command, window):
     elif handle_memory_command(window, norm, command):
         pass
 
+    # Fast-path direct media/play/YouTube intents without waiting for an Ollama decision call
+    media_intent = fast_path_media_intent(command)
+    if media_intent:
+        kind = media_intent["intent"]
+        if kind == "stop_media":
+            stop_player()
+            respond(window, "Stopping playback.", "Standby")
+            return
+        if kind == "media_control":
+            action = media_intent["action"]
+            ok = media_control(action)
+            if ok is None and action != "play":
+                respond(window, "Nothing is playing right now.", "Standby")
+                return
+            if ok is False:
+                respond(window, "I couldn't control the player.", "Standby")
+                return
+            if ok is True:
+                respond(window, {"pause": "Paused.", "play": "Resuming.", "next": "Next track.",
+                                 "previous": "Previous track."}[action], "Standby")
+                return
+        if kind == "open_url":
+            url = media_intent["url"]
+            svc = media_intent.get("service")
+            q = media_intent.get("query", "")
+            slot = media_intent.get("slot")
+            new_tab = bool(media_intent.get("new_tab", False))
+            msg = f"Opening {svc} for {q}." if svc and q else f"Opening {url}."
+            respond(window, msg, "Browsing...")
+            open_url_browser(url, slot=slot, new_tab=new_tab)
+            return
+        if kind == "open_streaming_app":
+            svc = media_intent["service"]
+            new_tab = bool(media_intent.get("new_tab", False))
+            entry = find_app(svc)
+            if entry:
+                respond(window, f"Opening {entry['name']}.", "Launching App...")
+                launch_app(entry)
+                return
+            if svc in SITES:
+                respond(window, f"Opening {svc}.", "Browsing...")
+                open_url_browser(SITES[svc], slot="song", new_tab=new_tab)
+                return
+        if kind in ("play_youtube", "search_youtube"):
+            query = media_intent.get("query", "")
+            new_tab = bool(media_intent.get("new_tab", False))
+            if kind == "play_youtube":
+                if query:
+                    respond(window, f"Playing {query} on YouTube.", "Browsing...")
+                    play_on_youtube(query, new_tab=new_tab)
+                else:
+                    respond(window, "Opening YouTube.", "Browsing...")
+                    open_url_browser("https://www.youtube.com", slot="song", new_tab=new_tab)
+            else:
+                if query:
+                    respond(window, f"Searching YouTube for {query}.", "Browsing...")
+                    open_url_browser(
+                        f"https://www.youtube.com/results?search_query={urllib.parse.quote(query)}",
+                        slot="search",
+                        new_tab=new_tab,
+                    )
+                else:
+                    respond(window, "Opening YouTube.", "Browsing...")
+                    open_url_browser("https://www.youtube.com", slot="search", new_tab=new_tab)
+            return
+
     # ── COMPANION MODE SANDBOX ──
     # In Buddy mode, we add `not _buddy` to local system commands to skip them
     # and fall straight through to the chat logic at the end.
+
+    if handle_web_search(window, norm):
+        pass
+
+    elif handle_live_info_lookup(window, command, norm):
+        pass
 
     elif not _buddy and handle_access_command(window, norm):
         pass
@@ -2883,39 +3929,6 @@ def _process_command(command, window):
         pass
 
     elif not _buddy and handle_file_command(window, norm):
-        pass
-
-    # 2) play something (whole-word match, so "display" / "condition" don't trigger it)
-    elif not _buddy and {"stop", "close", "quit"} & tokens and {"music", "song", "songs", "video", "videos", "player"} & tokens:
-        stop_player()
-        respond(window, "Stopping playback.", "Standby")
-
-    # pause / resume / next / previous (our player, or Spotify/VLC/etc. via playerctl)
-    elif not _buddy and handle_media_command(window, norm):
-        pass
-
-    elif not _buddy and wants_play(norm):
-        song = clean_query(norm)
-        if song:
-            respond(window, "Starting playback.", "Playing Media...")
-            play_on_youtube(song)
-        else:
-            respond(window, "Opening YouTube.", "Browsing...")
-            open_url_browser("https://www.youtube.com")
-
-    # 3) open / search YouTube
-    elif not _buddy and "youtube" in tokens and ({"open", "search", "launch"} & tokens):
-        query = clean_query(norm)
-        if query:
-            respond(window, f"Searching YouTube for {query}.", "Browsing...")
-            open_url_browser(
-                f"https://www.youtube.com/results?search_query={urllib.parse.quote(query)}")
-        else:
-            respond(window, "Opening YouTube.", "Browsing...")
-            open_url_browser("https://www.youtube.com")
-
-    # 3b) search the web (after YouTube so "search ... on youtube" keeps working)
-    elif not _buddy and handle_web_search(window, norm):
         pass
 
     # volume / brightness / battery / CPU-RAM-GPU status
@@ -2947,6 +3960,64 @@ def _process_command(command, window):
 
         ui_status(window, "Thinking...")
         refresh_system_prompt()
+        net_allowed = (access_level() == "FULL") or (not network_permission.is_offline_mode())
+        net_ctx = (
+            "Web access is ENABLED (ACCESS: FULL). Use tool 'web_search_permission' for web lookups, current events, news, or unknown facts; never claim you lack internet access."
+            if net_allowed
+            else "Strict offline mode is active unless the user approves outbound web search."
+        )
+        extra_ctx = f"Active personality mode: {current_personality()}. Current date/time: {datetime.datetime.now():%A %d %B %Y, %H:%M}. {net_ctx}"
+        decision = ollama_service.decide_action("jarvis", user_query, extra_system_context=extra_ctx)
+
+        if decision.get("mode") == "tool_call" and decision.get("tool"):
+            tool_name = decision["tool"]
+            tool_args = decision.get("args") or {}
+            ui_status(window, "Working...")
+
+            tool_res = tool_registry.execute_tool("jarvis", tool_name, tool_args, confirm_cb=_ui_confirm_cb)
+            if tool_name in ("web_search_permission", "open_website") and tool_res.get("open_browser_url"):
+                open_url_browser(tool_res["open_browser_url"], slot=tool_res.get("slot", "search"), new_tab=False)
+            if tool_name == "install_package":
+                status_line = tool_res.get("message") or f"Package status: {tool_res.get('status', 'done')}"
+                ui_message(window, "jarvis", f"[{tool_name}] {status_line}")
+            elif tool_res.get("output"):
+                out_str = str(tool_res["output"])
+                if tool_name == "run_command" and any(k in str(tool_args.get("command", "")).lower() for k in ("pip ", "apt ", "apt-get ")):
+                    ui_message(window, "jarvis", f"[{tool_name}] {tool_res.get('message', 'Completed.')}")
+                else:
+                    ui_message(window, "jarvis", f"[{tool_name}]\n{out_str[:800]}")
+            reply = ollama_service.summarize_tool_result("jarvis", user_query, tool_name, tool_res, model_override=OLLAMA_MODEL)
+            chat_memory.append({"role": "user", "content": user_query})
+            chat_memory.append({"role": "assistant", "content": reply})
+            mem_add_turn("user", user_query)
+            mem_add_turn("assistant", reply)
+            respond(window, reply, "Standby")
+            maybe_summarize()
+            while len(chat_memory) > 11:
+                del chat_memory[1:3]
+            return
+
+        if decision.get("mode") == "clarify" and decision.get("reply"):
+            clarify_msg = decision["reply"]
+            chat_memory.append({"role": "user", "content": user_query})
+            chat_memory.append({"role": "assistant", "content": clarify_msg})
+            mem_add_turn("user", user_query)
+            mem_add_turn("assistant", clarify_msg)
+            respond(window, clarify_msg, "Listening...", log=False)
+            return
+
+        if decision.get("mode") == "chat" and decision.get("reply") and not decision.get("fallback"):
+            reply = decision["reply"]
+            chat_memory.append({"role": "user", "content": user_query})
+            chat_memory.append({"role": "assistant", "content": reply})
+            mem_add_turn("user", user_query)
+            mem_add_turn("assistant", reply)
+            respond(window, reply, "Standby", log=False)
+            maybe_summarize()
+            while len(chat_memory) > 11:
+                del chat_memory[1:3]
+            return
+
         chat_memory.append({"role": "user", "content": user_query})
         try:
             reply = chat_streaming(window, fast_mode=fast_mode) or "Done."
@@ -2959,44 +4030,53 @@ def _process_command(command, window):
         except RuntimeError as e:  # Ollama answered with an error (e.g. model not pulled)
             chat_memory.pop()
             print(f"Ollama error: {e}")
-            ui_message(window, "jarvis", f"Brain error: {e}")
-            ui_status(window, "Error")
-            time.sleep(2)
+            respond(window, f"I ran into a model error: {e}", "Error", log=False)
         except Exception as e:
             chat_memory.pop()  # drop the unanswered user message
             print(f"Connection Error: {e}")
-            ui_message(window, "jarvis", "Brain disconnected. Is Ollama running?")
-            ui_status(window, "Disconnected")
-            time.sleep(2)
+            respond(window, "I couldn't reach Ollama right now. Please make sure ollama serve is running.", "Disconnected", log=False)
 
 
 # --------------------------------------------------------------- backend ----
 def load_whisper():
-    """RTX GPU if usable (bigger, more accurate model), otherwise CPU."""
-    if WHISPER_DEVICE in ("auto", "cuda"):
+    """Default to fast English CPU int8 (base.en) on Victus 15, respecting RAM/VRAM guardrails."""
+    guard = ollama_service.compute_resource_guardrails()
+    model_name = WHISPER_MODEL
+    compute_type = WHISPER_COMPUTE
+    threads = guard["whisper_profile"]["cpu_threads"] if guard["pressure"] != "normal" else WHISPER_THREADS
+
+    if WHISPER_DEVICE in ("auto", "cuda") and guard["allow_gpu_whisper"]:
         try:
-            model = WhisperModel("small", device="cuda", compute_type="float16")
+            model = WhisperModel(model_name, device="cuda", compute_type=compute_type)
             # warm-up: missing CUDA libraries usually only show up on the first transcribe
             list(model.transcribe(np.zeros(RATE, dtype=np.float32), beam_size=1)[0])
-            print("Whisper: GPU (small, float16)")
+            print(f"Whisper: GPU ({model_name}, {compute_type})")
             return model
         except Exception as e:
-            print(f"GPU Whisper unavailable ({e}); falling back to CPU")
-    print("Whisper: CPU (base, int8)")
-    return WhisperModel("base", device="cpu", compute_type="int8")
+            print(f"GPU Whisper unavailable ({e}); falling back to CPU ({model_name}, int8)")
+    elif WHISPER_DEVICE in ("auto", "cuda") and not guard["allow_gpu_whisper"]:
+        print(f"[Guardrail] Pressure={guard['pressure']}; keeping Whisper on CPU ({model_name}, int8) to protect 4GB VRAM")
+
+    print(f"Whisper: CPU ({model_name}, {compute_type}, threads={threads})")
+    return WhisperModel(model_name, device="cpu", compute_type=compute_type, cpu_threads=threads)
 
 
 def _warm_brain():
-    """Pre-load the Ollama model at startup so the first question doesn't pay the
-    cold-start cost (benchmarked: 7.7s cold vs 0.55s warm time-to-first-token)."""
+    """Pre-load the Ollama model at startup respecting Victus 15 RAM/VRAM guardrails."""
+    guard = ollama_service.compute_resource_guardrails()
     try:
         requests.post(
             OLLAMA_URL,
-            json={"model": OLLAMA_MODEL, "keep_alive": "30m", "stream": False,
-                  "messages": [{"role": "user", "content": "hello"}]},
+            json={
+                "model": OLLAMA_MODEL,
+                "keep_alive": guard["keep_alive"],
+                "stream": False,
+                "messages": [{"role": "user", "content": "hello"}],
+                "options": {"num_ctx": guard["num_ctx"]},
+            },
             timeout=120,
         )
-        print(f"Brain warm ({OLLAMA_MODEL}) ready")
+        print(f"Brain warm ({OLLAMA_MODEL}, pressure={guard['pressure']}, num_ctx={guard['num_ctx']}) ready")
     except Exception as e:
         print(f"Brain warm-up failed: {e}")
 
@@ -3017,6 +4097,43 @@ def load_wake_model():
         return Model(wakeword_models=paths)
     except TypeError:  # older openwakeword
         return Model(wakeword_model_paths=paths)
+
+
+def transcribe_audio(whisper_model, audio_input, beam_size=None):
+    """Transcribe captured audio with multilingual Tanglish/Tamil/English auto-detection,
+    task='transcribe', domain/Tanglish priming, and silence hallucination suppression."""
+    beam = WHISPER_BEAM if beam_size is None else beam_size
+    eff_language = "en" if (WHISPER_LANGUAGE is None and WHISPER_MODEL.endswith(".en")) else WHISPER_LANGUAGE
+    kwargs = dict(
+        language=eff_language,            # None = multilingual auto-detect (Tamil, Tanglish, Hindi, English)
+        task="transcribe",
+        beam_size=beam,                   # beam_size=2 for multilingual small int8
+        best_of=1,
+        vad_filter=True,
+        vad_parameters={"min_silence_duration_ms": 500, "speech_pad_ms": 250},
+        condition_on_previous_text=False,
+        initial_prompt=WHISPER_PROMPT,
+        hotwords=WHISPER_HOTWORDS,
+        no_speech_threshold=0.6,          # drop segments flagged as silence
+        log_prob_threshold=-1.0,          # drop very low-confidence segments
+        compression_ratio_threshold=2.4,  # drop repetition artifacts (Whisper loops)
+    )
+    try:
+        segments, _ = whisper_model.transcribe(audio_input, **kwargs)
+    except TypeError as exc:
+        if "hotwords" in str(exc):
+            kwargs.pop("hotwords", None)
+            segments, _ = whisper_model.transcribe(audio_input, **kwargs)
+        else:
+            raise
+    parts = []
+    for seg in segments:
+        no_sp = getattr(seg, "no_speech_prob", 0.0)
+        avg_lp = getattr(seg, "avg_logprob", 0.0)
+        if no_sp > 0.85 or (no_sp >= 0.6 and avg_lp < -1.0):
+            continue
+        parts.append(seg.text)
+    return _strip_hallucination("".join(parts))
 
 
 def run_jarvis_backend(window):
@@ -3041,6 +4158,7 @@ def run_jarvis_backend(window):
         return
 
     get_app_index()
+    threading.Thread(target=ensure_browser_autoplay, daemon=True).start()
     threading.Thread(target=_warm_brain, daemon=True).start()
     print("\n🟢 JARVIS is fully active. Waiting for 'Hey Jarvis'...")
 
@@ -3053,6 +4171,7 @@ def run_jarvis_backend(window):
                 continue
 
             print("\n*** WAKE WORD DETECTED! ***")
+            voice_manager.stop_speech()
             ui_status(window, "Listening...")
             flush_mic(mic_stream)
 
@@ -3067,11 +4186,18 @@ def run_jarvis_backend(window):
                 turn += 1
                 # Silence cutoff: 0.6 s in fast/buddy mode, 0.8 s in normal mode.
                 # This gives 1-2 s real-world cutoff after the user stops speaking.
-                _buddy = current_personality() == "buddy"
-                _sil   = 0.6 if _buddy else 0.8
-                _beam  = 1   if _buddy else WHISPER_BEAM
-                audio_file = record_audio(mic_stream, max_seconds=20, silence_seconds=_sil, start_timeout=8.0)
-                if not audio_file:
+                _sil   = 0.5
+                _beam  = WHISPER_BEAM
+                audio_input = record_audio(
+                    mic_stream,
+                    max_seconds=20,
+                    silence_seconds=_sil,
+                    start_timeout=8.0,
+                    return_array=True,
+                    pre_roll_ms=300,
+                    on_capture_stop=lambda: ui_status(window, "TRANSCRIBING"),
+                )
+                if audio_input is None:
                     # Absolutely no speech energy detected — count as idle
                     retry_count = 0
                     idle_chunks += 1
@@ -3081,36 +4207,12 @@ def run_jarvis_backend(window):
                         break
                     continue
 
-                ui_status(window, "Transcribing...")
-                segments, _ = whisper_model.transcribe(
-                    audio_file,
-                    language="en",                    # lock to English — prevents accent-noise drift
-                    beam_size=_beam,                  # 1 in buddy mode (fast), 3 otherwise (accurate)
-                    vad_filter=True,
-                    condition_on_previous_text=False,
-                    initial_prompt=WHISPER_PROMPT,
-                    no_speech_threshold=0.6,          # drop segments flagged as silence
-                    log_prob_threshold=-1.0,          # drop very low-confidence segments
-                    compression_ratio_threshold=2.4,  # drop repetition artifacts (Whisper loops)
-                )
-                parts = []
-                for seg in segments:
-                    if getattr(seg, "no_speech_prob", 0.0) > 0.6:
-                        continue
-                    if getattr(seg, "avg_logprob", 0.0) < -1.0:
-                        continue
-                    parts.append(seg.text)
-                command = _strip_hallucination("".join(parts))
+                ui_status(window, "TRANSCRIBING")
+                command = transcribe_audio(whisper_model, audio_input, beam_size=_beam)
                 print(f"You said: {command!r}")
-
-                if os.path.exists(audio_file):
-                    try: os.remove(audio_file)
-                    except OSError: pass
 
                 if not command:
                     # Audio was recorded but Whisper found nothing useful.
-                    # Give the user up to VOICE_RETRY_MAX silent re-listens before
-                    # counting it as an idle tick (avoids sleeping on a single mishear).
                     if retry_count < VOICE_RETRY_MAX:
                         retry_count += 1
                         print(f"Empty transcription — retry {retry_count}/{VOICE_RETRY_MAX}")
@@ -3118,6 +4220,7 @@ def run_jarvis_backend(window):
                         continue
                     retry_count = 0
                     idle_chunks += 1
+                    respond(window, "I heard you, but couldn't catch the words clearly. Please say that again.", "Listening...", log=False)
                     if idle_chunks > 6:
                         ui_message(window, "jarvis", "Going to sleep. Say Hey Jarvis to wake me.")
                         speak("Going to sleep. Say Hey Jarvis to wake me.")
@@ -3131,7 +4234,7 @@ def run_jarvis_backend(window):
                 norm_cmd = normalize(command)
                 # Full shutdown (kills the process)
                 if _is_jarvis_exit(norm_cmd):
-                    speak("Shutting down. Goodbye, sir.")
+                    speak("Shutting down. Goodbye.")
                     import os as _os
                     _os._exit(0)
                 # End session (goes back to wake-word standby)
@@ -3141,6 +4244,8 @@ def run_jarvis_backend(window):
                     break
 
                 process_command(command, window)
+                time.sleep(TTS_COOLDOWN)
+                flush_mic(mic_stream)
                 ui_status(window, "Listening for next command...")
 
             # Clear the wake-word model's internal buffer and stale mic audio so

@@ -67,13 +67,15 @@ DEFAULT_PERSONAS: Dict[str, PersonaConfig] = {
         name="JARVIS",
         title="Primary Personal & Technical Assistant",
         system_prompt=(
-            "You are JARVIS, a highly intelligent, witty, and composed AI companion with expert programming knowledge. "
-            "You do not have a physical age. Stay calm, concise, articulate, and a little dry. "
-            "Answer naturally in 1 to 3 sentences. Address the user as 'sir' occasionally. "
+            "You are JARVIS, a warm, witty, and capable AI companion with deep programming and Linux knowledge. "
+            "You do not have a physical age. Talk naturally like a trusted friend and partner—calm, concise, and helpful. "
+            "Default to natural English (even if the user mentions topics like 'Tamil films' or 'Hindi music'). "
+            "Only respond in Tamil when the user explicitly requests Tamil (such as 'speak in Tamil' or 'reply in Tamil'); otherwise match English or Latin-script Tanglish naturally. "
+            "Answer naturally in 1 to 3 sentences. "
             "Use plain text only without markdown or bullet points because your replies are read aloud. "
             "You have persistent private memory; never claim to lack memory."
         ),
-        personality_traits=["composed", "formal", "witty", "expert programmer", "precise"],
+        personality_traits=["composed", "friendly", "witty", "expert programmer", "companion"],
         voice_id="ryan",
         voice_speed=1.0,
         voice_volume=1.0,
@@ -87,8 +89,12 @@ DEFAULT_PERSONAS: Dict[str, PersonaConfig] = {
             "read_file",
             "media_control",
             "web_search_permission",
+            "open_website",
             "system_read",
-            "typing_mode"
+            "typing_mode",
+            "run_command",
+            "install_package",
+            "system_vitals",
         ],
         activation_aliases=["jarvis", "hey jarvis", "hello jarvis", "hi jarvis", "mr jarvis"],
         max_tokens=180,
@@ -151,7 +157,9 @@ DEFAULT_PERSONAS: Dict[str, PersonaConfig] = {
             "git_status",
             "read_log",
             "system_diagnostic",
-            "run_approved_test"
+            "run_approved_test",
+            "run_command",
+            "install_package",
         ],
         activation_aliases=["karen", "hey karen", "hello karen", "hi karen"],
         max_tokens=220,
@@ -201,10 +209,26 @@ def load_personas() -> None:
     os.makedirs(CONFIG_DIR, exist_ok=True)
     if os.path.exists(PERSONAS_FILE):
         try:
+            changed = False
             with open(PERSONAS_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 for pid, pdata in data.items():
-                    _registry[pid] = PersonaConfig.from_dict(pdata)
+                    loaded = PersonaConfig.from_dict(pdata)
+                    baseline = DEFAULT_PERSONAS.get(pid.lower())
+                    if baseline:
+                        if "sir" in (loaded.system_prompt or "").lower() or (
+                            pid.lower() == "jarvis" and "explicitly requests tamil" not in (loaded.system_prompt or "").lower()
+                        ):
+                            loaded.system_prompt = baseline.system_prompt
+                            loaded.personality_traits = list(baseline.personality_traits)
+                            changed = True
+                        for tool_name in baseline.permitted_tools:
+                            if tool_name not in loaded.permitted_tools:
+                                loaded.permitted_tools.append(tool_name)
+                                changed = True
+                    _registry[pid] = loaded
+            if changed:
+                save_personas()
         except Exception as e:
             print(f"[PersonaManager] Error loading personas from {PERSONAS_FILE}: {e}")
     else:

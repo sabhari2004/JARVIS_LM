@@ -5,17 +5,105 @@ Provides isolated multi-turn chat generation over one shared local Ollama model 
 """
 
 import os
+import gc
+import re
 import json
+import datetime
+import subprocess
+import psutil
 import requests
-from typing import Dict, Any, List, Optional, Callable
+from typing import Dict, Any, List, Optional, Callable, Tuple
 
 import persona_manager
 import memory_manager
+import network_permission
+import tool_registry
 
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 OLLAMA_CHAT_URL = f"{OLLAMA_BASE_URL}/api/chat"
 OLLAMA_TAGS_URL = f"{OLLAMA_BASE_URL}/api/tags"
 DEFAULT_MODEL = os.environ.get("JARVIS_LLM", "llama3.2:3b")
+DEFAULT_NUM_CTX = int(os.environ.get("JARVIS_NUM_CTX", "2048"))
+
+
+def _ensure_offline_safe_url() -> Optional[str]:
+    """Ensure Ollama endpoint is loopback-only when strict offline mode is active."""
+    if network_permission.is_offline_mode() and not network_permission.is_local_url(OLLAMA_BASE_URL):
+        return f"Blocked non-local Ollama URL '{OLLAMA_BASE_URL}' while offline lock is active."
+    return None
+
+
+def get_resource_snapshot() -> Dict[str, Any]:
+    """Read real RAM (psutil) and NVIDIA VRAM (nvidia-smi) metrics for Victus 15 guardrails."""
+    mem = psutil.virtual_memory()
+    snap: Dict[str, Any] = {
+        "ram_total_gb": round(mem.total / (1024**3), 2),
+        "ram_available_gb": round(mem.available / (1024**3), 2),
+        "ram_percent": float(mem.percent),
+        "vram_total_mb": None,
+        "vram_free_mb": None,
+        "vram_used_mb": None,
+    }
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.total,memory.free,memory.used", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=2,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        first_line = out.splitlines()[0] if out else ""
+        parts = [p.strip() for p in first_line.split(",")]
+        if len(parts) >= 3:
+            snap["vram_total_mb"] = float(parts[0])
+            snap["vram_free_mb"] = float(parts[1])
+            snap["vram_used_mb"] = float(parts[2])
+    except Exception:
+        pass
+    return snap
+
+
+def compute_resource_guardrails(snapshot: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """
+    Compute memory/VRAM guardrails tailored to 4 GB VRAM + 8 GB RAM (HP Victus 15).
+    Adjusts Ollama num_ctx, keep_alive, max_tokens, and Whisper device recommendation.
+    """
+    snap = snapshot if snapshot is not None else get_resource_snapshot()
+    ram_pct = float(snap.get("ram_percent", 0.0))
+    ram_avail = float(snap.get("ram_available_gb", 8.0))
+    vram_free = snap.get("vram_free_mb")
+
+    if ram_pct >= 90.0 or ram_avail < 1.0 or (vram_free is not None and vram_free < 900.0):
+        gc.collect()
+        return {
+            "pressure": "critical",
+            "num_ctx": min(DEFAULT_NUM_CTX, 512),
+            "keep_alive": "1m",
+            "max_predict": 100,
+            "allow_gpu_whisper": False,
+            "whisper_profile": {"model": "base.en", "device": "cpu", "compute_type": "int8", "cpu_threads": 4},
+            "snapshot": snap,
+        }
+
+    if ram_pct >= 80.0 or ram_avail < 1.8 or (vram_free is not None and vram_free < 1600.0):
+        return {
+            "pressure": "elevated",
+            "num_ctx": min(DEFAULT_NUM_CTX, 1024),
+            "keep_alive": "5m",
+            "max_predict": 150,
+            "allow_gpu_whisper": False,
+            "whisper_profile": {"model": "base.en", "device": "cpu", "compute_type": "int8", "cpu_threads": 4},
+            "snapshot": snap,
+        }
+
+    return {
+        "pressure": "normal",
+        "num_ctx": DEFAULT_NUM_CTX,
+        "keep_alive": "15m",
+        "max_predict": 220,
+        "allow_gpu_whisper": vram_free is None or vram_free >= 1800.0,
+        "whisper_profile": {"model": "base.en", "device": "cpu", "compute_type": "int8", "cpu_threads": 6},
+        "snapshot": snap,
+    }
 
 
 def check_ollama_status(model_name: str = DEFAULT_MODEL) -> Dict[str, Any]:
@@ -54,10 +142,19 @@ def check_ollama_status(model_name: str = DEFAULT_MODEL) -> Dict[str, Any]:
         }
 
 
+def get_current_datetime_context() -> str:
+    """Return real system date/year/time guidance for grounding Ollama context."""
+    now = datetime.datetime.now()
+    return (
+        f"Real system date/time: {now:%A, %d %B %Y %H:%M} (current year {now.year}). "
+        f"Always use {now.year} as the current year and never invent or guess unverified current movie releases, news, or live {now.year} events."
+    )
+
+
 def build_messages(persona_id: str, current_prompt: str, max_history: int = 12) -> List[Dict[str, str]]:
     """
     Construct model context with strict persona isolation:
-    1. Persona system prompt with specific personality instructions.
+    1. Persona system prompt + current real date/year grounding.
     2. Private facts belonging exclusively to this persona.
     3. Shared user facts (if permitted).
     4. Relevant recent turns from this persona's isolated conversation history.
@@ -67,7 +164,7 @@ def build_messages(persona_id: str, current_prompt: str, max_history: int = 12) 
     if not p:
         p = persona_manager.get_persona("jarvis")
 
-    system_content = p.system_prompt
+    system_content = f"{p.system_prompt}\n\n{get_current_datetime_context()}"
 
     # Inject persona's private facts
     facts = memory_manager.get_facts(p.id)
@@ -104,9 +201,15 @@ def generate_chat(
     Generate an offline LLM response for the designated persona.
     Ensures context isolation and streams tokens if callback provided.
     """
+    url_err = _ensure_offline_safe_url()
+    if url_err:
+        return url_err
+
+    guard = compute_resource_guardrails()
     model = model_override or DEFAULT_MODEL
     p = persona_manager.get_persona(persona_id)
-    num_predict = p.max_tokens if p else 180
+    raw_predict = p.max_tokens if p else 180
+    num_predict = min(raw_predict, guard["max_predict"])
     temperature = p.temperature if p else 0.6
 
     messages = build_messages(persona_id, prompt)
@@ -115,10 +218,11 @@ def generate_chat(
         "model": model,
         "messages": messages,
         "stream": stream_chunk_cb is not None,
-        "keep_alive": "30m",
+        "keep_alive": guard["keep_alive"],
         "options": {
             "num_predict": num_predict,
-            "temperature": temperature
+            "temperature": temperature,
+            "num_ctx": guard["num_ctx"],
         }
     }
 
@@ -161,3 +265,277 @@ def generate_chat(
     except Exception as e:
         error_msg = f"Inference error: {e}"
         return error_msg
+
+
+def _extract_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
+    """Parse JSON object from model output, tolerating accidental markdown code fences."""
+    text = (raw_text or "").strip()
+    if not text:
+        return None
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text).strip()
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        m = re.search(r"\{.*\}", text, re.S)
+        if m:
+            try:
+                parsed = json.loads(m.group(0))
+                return parsed if isinstance(parsed, dict) else None
+            except Exception:
+                return None
+    return None
+
+
+def _format_tool_catalog(specs: Dict[str, Dict[str, Any]]) -> str:
+    if not specs:
+        return "No tools are currently enabled; always choose mode 'chat'."
+    lines = []
+    for name, spec in specs.items():
+        arg_parts = []
+        for aname, arules in spec.get("args", {}).items():
+            req = "required" if arules.get("required") else "optional"
+            enum_vals = arules.get("enum")
+            t_str = "/".join(enum_vals) if enum_vals else arules.get("type", "str")
+            arg_parts.append(f"{aname}: {t_str} ({req})")
+        args_desc = ", ".join(arg_parts) if arg_parts else "none"
+        lines.append(f"- {name}: {spec.get('description', '')} Args: [{args_desc}]")
+    return "\n".join(lines)
+
+
+_INSTALL_INTENT_RE = re.compile(
+    r"\b(install|setup|set\s+up|add|pip|apt|apt-get|pkexec|package|upgrade|uninstall|remove)\b",
+    re.I,
+)
+_NON_PACKAGE_WORDS = {
+    "none", "null", "package", "packages", "software", "tool", "tools",
+    "update", "upgrade", "jarvis", "learning", "learn", "speed", "faster",
+    "improve", "improvement", "memory", "ai", "assistant", "voice", "whisper",
+}
+
+
+_EXPLICIT_TAMIL_RE = re.compile(
+    r"(?:\b(?:speak|reply|talk|respond|answer|write|chat|converse)\s+(?:to\s+me\s+)?in\s+tamil\b|"
+    r"\btamil\s+(?:la|lo|il)\s+(?:pesu|pesunga|sollu|sollunga|reply)\b|"
+    r"\bswitch\s+(?:language\s+)?to\s+tamil\b)",
+    re.I,
+)
+
+
+def is_explicit_tamil_request(text: str) -> bool:
+    """Return True only when the user explicitly asks to speak/reply in Tamil
+    (never when merely mentioning topics like 'Tamil films')."""
+    return bool(_EXPLICIT_TAMIL_RE.search(text or ""))
+
+
+def decide_action(
+    persona_id: str,
+    prompt: str,
+    max_history: int = 8,
+    timeout: int = 30,
+    model_override: Optional[str] = None,
+    extra_system_context: str = "",
+) -> Dict[str, Any]:
+    """
+    Ask local Ollama to choose structurally between natural companion chat,
+    a permitted tool call, or a short clarification question.
+    Always fails safely back to chat mode on malformed output or errors.
+    """
+    url_err = _ensure_offline_safe_url()
+    if url_err:
+        return {"mode": "chat", "tool": None, "args": {}, "reply": url_err, "fallback": True}
+
+    pid = (persona_id or "jarvis").lower().strip()
+    p = persona_manager.get_persona(pid) or persona_manager.get_persona("jarvis")
+    specs = tool_registry.get_tool_specs(p.id)
+    catalog_text = _format_tool_catalog(specs)
+
+    wants_tamil = is_explicit_tamil_request(prompt)
+    lang_rule = (
+        "The user explicitly asked you to respond in Tamil. Write 'reply' naturally in Tamil."
+        if wants_tamil
+        else "CRITICAL LANGUAGE RULE: Reply ONLY in natural English (or Latin-script Tanglish ONLY if the user's message is written in Tanglish). Do NOT reply in Tamil script even if the topic mentions Tamil films or songs."
+    )
+
+    now = datetime.datetime.now()
+    decision_instructions = (
+        "\n\nYou must output ONLY a single valid JSON object matching this schema:\n"
+        '{"mode": "chat" | "tool_call" | "clarify", "tool": string | null, "args": object, "reply": string}\n'
+        "Rules:\n"
+        f"1. Use mode 'chat' for normal conversation, brainstorming, or questions about improving JARVIS, speed, learning, or coding help. {lang_rule} Write 'reply' as 1-3 plain-text sentences, no markdown, no formal titles.\n"
+        f"2. Use mode 'tool_call' ONLY when the user explicitly requests an action (check system vitals, web search when internet/FULL access is enabled, read/check a file, git status, manage tasks/notes, run a command, or install a specifically named package). For current/today releases, theatre movies right now, or live {now.year} info (including Tanglish like 'ippo enna padam release aayirukku'), choose tool 'web_search_permission' instead of guessing.\n"
+        "3. STRICT RULE for 'install_package': ONLY choose 'install_package' when the user explicitly names a concrete software or package name to install (for example 'install htop', 'install node', 'pip install requests'). General talk about improving JARVIS, learning, or speed MUST use mode 'chat' (or 'clarify' if they asked to install something without naming what).\n"
+        "4. Use mode 'clarify' if the user wants an install/command/file action but a package name, path, or intent is missing or ambiguous. Ask one brief plain-text question in 'reply'.\n"
+        "5. Never invent tool names or arguments. For tools with no arguments (like system_vitals), pass args: {}.\n"
+        f"Permitted tools for {p.name}:\n{catalog_text}"
+    )
+    if extra_system_context:
+        decision_instructions += f"\n\nContext:\n{extra_system_context.strip()}"
+
+    messages = build_messages(p.id, prompt, max_history=max_history)
+    messages[0]["content"] += decision_instructions
+
+    guard = compute_resource_guardrails()
+    model = model_override or DEFAULT_MODEL
+    payload = {
+        "model": model,
+        "messages": messages,
+        "stream": False,
+        "format": "json",
+        "keep_alive": guard["keep_alive"],
+        "options": {
+            "num_predict": min(220, guard["max_predict"]),
+            "temperature": min(p.temperature, 0.2),
+            "num_ctx": guard["num_ctx"],
+        },
+    }
+
+    try:
+        resp = requests.post(OLLAMA_CHAT_URL, json=payload, timeout=timeout)
+        if resp.status_code != 200:
+            raise RuntimeError(f"Ollama returned HTTP {resp.status_code}")
+        raw = resp.json().get("message", {}).get("content", "")
+        parsed = _extract_json_object(raw)
+        if not parsed:
+            return {"mode": "chat", "tool": None, "args": {}, "reply": "", "fallback": True}
+
+        mode = str(parsed.get("mode", "chat")).strip().lower()
+        reply = str(parsed.get("reply") or "").strip()
+        tool_name = parsed.get("tool")
+        args = parsed.get("args") if isinstance(parsed.get("args"), dict) else {}
+
+        if mode == "tool_call":
+            if isinstance(tool_name, str) and tool_name in specs:
+                if tool_name == "install_package":
+                    pkg = str(args.get("package") or "").strip().lower()
+                    if (not pkg or pkg in _NON_PACKAGE_WORDS or not _INSTALL_INTENT_RE.search(prompt or "")):
+                        return {"mode": "chat", "tool": None, "args": {}, "reply": reply, "fallback": True}
+                return {
+                    "mode": "tool_call",
+                    "tool": tool_name,
+                    "args": args,
+                    "reply": reply,
+                    "fallback": False,
+                }
+            # Model picked an unknown or unpermitted tool -> fail safely to chat
+            return {"mode": "chat", "tool": None, "args": {}, "reply": reply, "fallback": True}
+
+        if mode == "clarify":
+            return {
+                "mode": "clarify",
+                "tool": None,
+                "args": {},
+                "reply": reply or "Could you repeat what you'd like me to run or install?",
+                "fallback": False,
+            }
+
+        return {"mode": "chat", "tool": None, "args": {}, "reply": reply, "fallback": False}
+
+    except requests.exceptions.ConnectionError:
+        return {
+            "mode": "chat",
+            "tool": None,
+            "args": {},
+            "reply": f"I'm unable to reach Ollama at {OLLAMA_BASE_URL}. Please start Ollama using 'ollama serve'.",
+            "fallback": True,
+        }
+    except Exception:
+        return {"mode": "chat", "tool": None, "args": {}, "reply": "", "fallback": True}
+
+
+def summarize_tool_result(
+    persona_id: str,
+    user_prompt: str,
+    tool_name: str,
+    tool_result: Dict[str, Any],
+    timeout: int = 25,
+    model_override: Optional[str] = None,
+) -> str:
+    """Turn a structured tool result into a concise plain-text companion response."""
+    fallback_msg = str(tool_result.get("message") or "").strip()
+    if not fallback_msg:
+        fallback_msg = "Done." if tool_result.get("status") == "success" else "That didn't go through."
+
+    if _ensure_offline_safe_url():
+        return fallback_msg
+
+    pid = (persona_id or "jarvis").lower().strip()
+    p = persona_manager.get_persona(pid) or persona_manager.get_persona("jarvis")
+    compact_res = json.dumps(tool_result, ensure_ascii=False)[:1400]
+    wants_tamil = is_explicit_tamil_request(user_prompt)
+    lang_note = (
+        "The user explicitly requested Tamil; respond naturally in Tamil."
+        if wants_tamil
+        else "Respond in natural English (or Latin-script Tanglish only if the user wrote in Tanglish); never output Tamil script."
+    )
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                f"{p.system_prompt}\n"
+                "Summarize the tool result below naturally in 1 to 2 plain-text sentences to be read aloud. "
+                f"{lang_note} "
+                "Report only facts present in the tool output; never invent success if status is error."
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"User asked: {user_prompt}\nTool '{tool_name}' returned: {compact_res}",
+        },
+    ]
+
+    guard = compute_resource_guardrails()
+    try:
+        resp = requests.post(
+            OLLAMA_CHAT_URL,
+            json={
+                "model": model_override or DEFAULT_MODEL,
+                "messages": messages,
+                "stream": False,
+                "keep_alive": guard["keep_alive"],
+                "options": {"num_predict": min(120, guard["max_predict"]), "temperature": 0.4, "num_ctx": guard["num_ctx"]},
+            },
+            timeout=timeout,
+        )
+        if resp.status_code == 200:
+            text = resp.json().get("message", {}).get("content", "").strip()
+            if text:
+                return text
+    except Exception:
+        pass
+    return fallback_msg
+
+
+def respond_with_tools(
+    persona_id: str,
+    prompt: str,
+    confirm_cb: Optional[Callable[[str, str, Dict[str, Any]], bool]] = None,
+    model_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Full Stage 1 turn handler: decide chat vs. tool_call, execute safely, and record isolated memory."""
+    pid = (persona_id or "jarvis").lower().strip()
+    decision = decide_action(pid, prompt, model_override=model_override)
+
+    if decision["mode"] == "tool_call" and decision["tool"]:
+        tool_res = tool_registry.execute_tool(pid, decision["tool"], decision["args"], confirm_cb=confirm_cb)
+        reply = summarize_tool_result(pid, prompt, decision["tool"], tool_res, model_override=model_override)
+        memory_manager.add_turn(pid, "user", prompt)
+        memory_manager.add_turn(pid, "assistant", reply)
+        return {
+            "mode": "tool_call",
+            "tool": decision["tool"],
+            "args": decision["args"],
+            "tool_result": tool_res,
+            "reply": reply,
+        }
+
+    reply = decision.get("reply") or ""
+    if decision.get("fallback") and not reply:
+        reply = generate_chat(pid, prompt, model_override=model_override)
+        return {"mode": "chat", "tool": None, "args": {}, "tool_result": None, "reply": reply}
+
+    memory_manager.add_turn(pid, "user", prompt)
+    memory_manager.add_turn(pid, "assistant", reply)
+    return {"mode": decision["mode"], "tool": None, "args": {}, "tool_result": None, "reply": reply}

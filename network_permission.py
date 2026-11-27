@@ -9,6 +9,7 @@ import os
 import time
 import uuid
 import threading
+from urllib.parse import urlparse
 from typing import Dict, Any, Optional, Callable
 
 def get_config_dir() -> str:
@@ -36,12 +37,65 @@ AUDIT_LOG = os.path.join(CONFIG_DIR, "audit.log")
 
 _offline_lock = True  # Strict offline by default
 _pending_requests: Dict[str, Dict[str, Any]] = {}
+_session_approvals: set = set()
 _lock = threading.RLock()
+
+
+def _session_scope_key(action: str, destination: str) -> tuple:
+    act = (action or "").strip().upper()
+    dest = (destination or "").strip()
+    try:
+        parsed = urlparse(dest)
+        if parsed.scheme in ("http", "https") and parsed.hostname:
+            return (act, parsed.hostname.lower())
+    except Exception:
+        pass
+    return (act, dest.lower())
+
+
+def is_session_approved(action: str, destination: str) -> bool:
+    """Return True if this action + destination host/scope was approved for the current session."""
+    key = _session_scope_key(action, destination)
+    with _lock:
+        return key in _session_approvals
+
+
+def grant_session_approval(action: str, destination: str) -> None:
+    """Remember approval for this action + destination host/scope for the current session."""
+    key = _session_scope_key(action, destination)
+    with _lock:
+        _session_approvals.add(key)
+    _log_audit("NETWORK_PERM_SESSION_GRANTED", f"Action={key[0]} Scope={key[1]}")
+
+
+def clear_session_approvals() -> None:
+    """Clear all remembered network approvals for the current session."""
+    with _lock:
+        _session_approvals.clear()
+    _log_audit("NETWORK_PERM_SESSION_CLEARED", "Cleared all session network approvals")
+
+
+def get_session_approvals() -> list:
+    """Return sorted list of active session-approved (action, scope) pairs."""
+    with _lock:
+        return [{"action": k[0], "scope": k[1]} for k in sorted(_session_approvals)]
 
 
 def is_offline_mode() -> bool:
     """Return whether platform is operating in strict offline mode."""
     return _offline_lock
+
+
+def is_local_url(url: str) -> bool:
+    """Return True if URL targets only local loopback addresses."""
+    try:
+        parsed = urlparse((url or "").strip())
+        if parsed.scheme not in ("http", "https"):
+            return False
+        host = (parsed.hostname or "").lower()
+        return host in ("localhost", "127.0.0.1", "::1")
+    except Exception:
+        return False
 
 
 def set_offline_lock(enabled: bool) -> None:
@@ -60,9 +114,15 @@ def request_network_access(
     timeout_sec: float = 30.0
 ) -> bool:
     """
-    Request explicit user permission for a single outbound network action.
+    Request explicit user permission for a single outbound network action,
+    or return True immediately if approved for the current session.
     Blocks until approved/denied or times out.
     """
+    if is_session_approved(action, destination):
+        scope = _session_scope_key(action, destination)
+        _log_audit("NETWORK_PERM_SESSION_HIT", f"Action={scope[0]} Scope={scope[1]} Dest={destination}")
+        return True
+
     req_id = str(uuid.uuid4())[:8]
     event = threading.Event()
     req_data = {
@@ -72,6 +132,7 @@ def request_network_access(
         "data_summary": data_summary,
         "timestamp": time.time(),
         "allowed": False,
+        "remember_session": False,
         "event": event
     }
 
@@ -87,11 +148,11 @@ def request_network_access(
             detail = (
                 f"Destination: {destination}\n"
                 f"Data to transmit: {data_summary}\n\n"
-                "Operation will only be authorized for this specific request."
+                "Click Allow for this request, or Allow for Session to remember this host."
             )
             # Support both existing showPermission and custom persona permission modals
             eval_js = (
-                f"if (typeof showPermission === 'function') {{ showPermission('{req_id}', {repr(title)}, {repr(detail)}); }}"
+                f"if (typeof showPermission === 'function') {{ showPermission('{req_id}', {repr(title)}, {repr(detail)}, null, true); }}"
                 f"else if (typeof window.showEdithPermission === 'function') {{ window.showEdithPermission('{req_id}', {repr(action)}, {repr(destination)}, {repr(detail)}); }}"
             )
             window.evaluate_js(eval_js)
@@ -114,16 +175,19 @@ def request_network_access(
         return False
 
     allowed = bool(res.get("allowed", False)) if res else False
+    if allowed and res and res.get("remember_session"):
+        grant_session_approval(action, destination)
     _log_audit("NETWORK_PERM_DECISION", f"ID={req_id} Action={action} Allowed={allowed}")
     return allowed
 
 
-def resolve_permission_request(req_id: str, allowed: bool) -> bool:
-    """Called by UI pywebview bridge when user clicks Allow or Deny."""
+def resolve_permission_request(req_id: str, allowed: bool, remember_session: bool = False) -> bool:
+    """Called by UI pywebview bridge when user clicks Allow, Allow for Session, or Deny."""
     with _lock:
         req = _pending_requests.get(req_id)
         if req:
             req["allowed"] = bool(allowed)
+            req["remember_session"] = bool(allowed and remember_session)
             req["event"].set()
             return True
     return False
