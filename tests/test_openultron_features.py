@@ -941,6 +941,97 @@ class TestOpenUltronUpgrades(unittest.TestCase):
         finally:
             jarvis.chat_memory[:] = orig_mem
 
+    def test_desktop_context_natural_queries_gtk_owner_and_hotkey_lifecycle(self):
+        import time
+        import types
+        import jarvis
+        import skydive_engine
+
+        fake_win = MagicMock()
+        orig_mem = list(jarvis.chat_memory)
+        try:
+            with patch("jarvis._collect_open_desktop_windows", return_value=("Terminal", ["Terminal", "Firefox"])), \
+                 patch("jarvis.mem_add_turn"), \
+                 patch("jarvis.respond") as resp_mock:
+                for q in (
+                    "what tabs are open right now?",
+                    "which windows are open?",
+                    "what apps are currently running?",
+                ):
+                    self.assertTrue(jarvis.handle_desktop_context_question(fake_win, q, jarvis.normalize(q)), q)
+                self.assertEqual(resp_mock.call_count, 3)
+                # Non-status capability query should not be hijacked
+                self.assertFalse(
+                    jarvis.handle_desktop_context_question(fake_win, "what apps open pdf files?", "what apps open pdf files")
+                )
+        finally:
+            jarvis.chat_memory[:] = orig_mem
+
+        # DesktopGuideOverlay main-thread ownership check avoids GLib.idle_add self-deadlock
+        ov = skydive_engine.DesktopGuideOverlay()
+        fake_gtk = MagicMock()
+        fake_gtk.main_level.return_value = 1
+        fake_win_obj = MagicMock()
+        fake_win_obj.get_screen.return_value.get_rgba_visual.return_value = None
+        fake_gtk.Window.return_value = fake_win_obj
+        fake_glib = MagicMock()
+        fake_glib.MainContext.default.return_value.is_owner.return_value = True
+        fake_gi = types.SimpleNamespace(
+            require_version=lambda *_a, **_kw: None,
+            repository=types.SimpleNamespace(Gtk=fake_gtk, Gdk=MagicMock(), GLib=fake_glib),
+        )
+        with patch.dict(os.environ, {"DISPLAY": ":0"}), \
+             patch.dict(sys.modules, {"gi": fake_gi, "gi.repository": fake_gi.repository, "cairo": MagicMock()}):
+            self.assertTrue(ov._ensure_loop())
+            fake_gtk.main.assert_not_called()
+            fake_glib.idle_add.assert_not_called()
+
+        # GlobalHotkeyWatcher start/stop lifecycle, Ctrl+Space, double-Esc, and short-keymap safety
+        hotkey_hits = []
+        esc_hits = []
+        sg = skydive_engine.SkydiveSafetyGuard(esc_window_sec=0.7)
+        keycodes = {"space": 65, "Escape": 9, "Control_L": 37, "Control_R": 105}
+        # Sequence: empty keymap -> Ctrl+Space -> idle -> Esc -> idle -> Esc
+        km_ctrl_space = [0] * 32
+        km_ctrl_space[37 >> 3] |= 1 << (37 & 7)
+        km_ctrl_space[65 >> 3] |= 1 << (65 & 7)
+        km_esc = [0] * 32
+        km_esc[9 >> 3] |= 1 << (9 & 7)
+        frames = iter([[], km_ctrl_space, km_ctrl_space, [0] * 32, km_esc, [0] * 32, km_esc])
+
+        class MockXDisplay:
+            def keysym_to_keycode(self, ks):
+                # XK.string_to_keysym returns ints; map by last query order or lookup
+                return self._map.get(ks, 0)
+            def query_keymap(self):
+                return next(frames, [0] * 32)
+            def close(self):
+                pass
+
+        from Xlib import XK
+        disp = MockXDisplay()
+        disp._map = {XK.string_to_keysym(k): v for k, v in keycodes.items()}
+        with patch.dict(os.environ, {"DISPLAY": ":0"}), \
+             patch("skydive_engine._x11_display", return_value=disp):
+            ghw = skydive_engine.GlobalHotkeyWatcher(
+                sg,
+                on_hotkey=lambda: hotkey_hits.append(1),
+                on_double_esc=lambda: esc_hits.append(1),
+            )
+            self.assertTrue(ghw.start())
+            deadline = time.monotonic() + 2.0
+            while (not hotkey_hits or not esc_hits) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            ghw.stop()
+            self.assertFalse(ghw._thread.is_alive())
+            self.assertEqual(len(hotkey_hits), 1)
+            self.assertGreaterEqual(len(esc_hits), 1)
+            self.assertTrue(sg.is_aborted())
+            # Restart cleanly after stop()
+            self.assertTrue(ghw.start())
+            ghw.stop()
+            self.assertFalse(ghw._thread.is_alive())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -477,6 +477,13 @@ class DesktopGuideOverlay:
 
             # CRITICAL: Never spawn a second Gtk.main() loop when pywebview already runs GTK on main thread.
             if Gtk.main_level() > 0:
+                try:
+                    is_main = bool(GLib.MainContext.default().is_owner())
+                except Exception:
+                    is_main = False
+                if is_main:
+                    _build_overlay()
+                    return self._gtk_ready
                 ready_ev = threading.Event()
                 def _on_main():
                     try:
@@ -548,7 +555,11 @@ class DesktopGuideOverlay:
         try:
             from gi.repository import GLib
             self._box = None
-            GLib.idle_add(lambda: (self._win.hide() if self._win is not None else None) and False)
+            def _do_hide():
+                if self._win is not None:
+                    self._win.hide()
+                return False
+            GLib.idle_add(_do_hide)
         except Exception:
             pass
 
@@ -678,6 +689,9 @@ class GlobalHotkeyWatcher:
 
     def stop(self) -> None:
         self._stop_ev.set()
+        th = self._thread
+        if th is not None and th.is_alive() and threading.current_thread() is not th:
+            th.join(timeout=0.5)
 
     def _run(self) -> None:
         d = _x11_display()
@@ -691,12 +705,16 @@ class GlobalHotkeyWatcher:
             kc_ctrl_r = d.keysym_to_keycode(XK.string_to_keysym("Control_R"))
 
             def _down(km, kc: int) -> bool:
-                return bool(kc and (km[kc >> 3] & (1 << (kc & 7))))
+                idx = int(kc) >> 3 if kc else -1
+                return bool(kc and km and 0 <= idx < len(km) and (km[idx] & (1 << (int(kc) & 7))))
 
             prev_combo = False
             prev_esc = False
             while not self._stop_ev.is_set():
                 km = d.query_keymap()
+                if not km:
+                    self._stop_ev.wait(0.06)
+                    continue
                 ctrl_down = _down(km, kc_ctrl_l) or _down(km, kc_ctrl_r)
                 space_down = _down(km, kc_space)
                 esc_down = _down(km, kc_esc)

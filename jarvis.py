@@ -2948,6 +2948,7 @@ def _collect_open_desktop_windows():
 
 _DESKTOP_WINDOWS_QUERY_RE = re.compile(
     r"\b(?:what|which|tell|show|list)\b.*\b(?:current|open|active|running)\b.*\b(?:tabs?|windows?|apps?|applications?)\b"
+    r"|\b(?:what|which|tell|show|list)\b.*\b(?:tabs?|windows?|apps?|applications?)\b.*\b(?:are\s+(?:currently\s+)?(?:open|active|running)|open\s+right\s+now)\b"
     r"|\b(?:current|open)\s+(?:browser\s+)?tabs?\b.*\b(?:linux|mint|desktop|using|right\s+now|open)\b",
     re.I,
 )
