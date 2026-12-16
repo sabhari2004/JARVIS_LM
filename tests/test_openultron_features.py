@@ -821,6 +821,126 @@ class TestOpenUltronUpgrades(unittest.TestCase):
             watcher._run()
         self.assertEqual(calls, [False])
 
+    def test_multilingual_talkback_memory_scrub_and_live_tabs_answers(self):
+        import json
+        import tempfile
+        import jarvis
+        import ollama_service
+        import voice_manager
+
+        # 1) Language detection across scripts & European Latin languages
+        self.assertEqual(voice_manager.detect_spoken_language("வணக்கம் நண்பா"), "ta")
+        self.assertEqual(voice_manager.detect_spoken_language("नमस्ते दोस्त"), "hi")
+        self.assertEqual(voice_manager.detect_spoken_language("നമസ്കാരം"), "ml")
+        self.assertEqual(voice_manager.detect_spoken_language("Hola, ¿cómo estás hoy?"), "es")
+        self.assertEqual(voice_manager.detect_spoken_language("Bonjour, comment allez-vous?"), "fr")
+        self.assertIsNone(voice_manager.detect_spoken_language("Tell me about Tamil films"))
+
+        # 2) Online neural multilingual TTS used when unlocked (ACCESS: FULL) & mpv plays native speech;
+        #    falls back cleanly when offline lock is active
+        fake_http = MagicMock(status_code=200, content=b"ID3" + b"\x00" * 512)
+        with patch.dict(os.environ, {"JARVIS_TAMIL_SPEECH": "1"}), \
+             patch("voice_manager.network_permission.is_offline_mode", return_value=False), \
+             patch("voice_manager.resolve_multilingual_voice_paths", return_value=(None, None)), \
+             patch("voice_manager.shutil.which", side_effect=lambda n: "/usr/bin/mpv" if n == "mpv" else None), \
+             patch("requests.get", return_value=fake_http) as req_mock, \
+             patch("voice_manager.subprocess.Popen", return_value=MagicMock(returncode=0)) as popen_mock:
+            ok_online = voice_manager.synthesize_and_play("வணக்கம் நண்பா", persona_id="jarvis", blocking=True)
+        self.assertTrue(ok_online)
+        req_mock.assert_called_once()
+        self.assertIn("tl=ta", req_mock.call_args[0][0])
+        self.assertEqual(popen_mock.call_args[0][0][0], "/usr/bin/mpv")
+
+        # Playback fallback: if aplay returns 1, paplay is invoked automatically
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wav_p = os.path.join(tmpdir, "t.wav")
+            with open(wav_p, "wb") as wf:
+                wf.write(b"RIFF" + b"\x00" * 100)
+            aplay_proc = MagicMock()
+            aplay_proc.wait.return_value = 1
+            paplay_proc = MagicMock()
+            paplay_proc.wait.return_value = 0
+            with patch("voice_manager.shutil.which", side_effect=lambda n: "/usr/bin/paplay" if n == "paplay" else None), \
+                 patch("voice_manager.subprocess.Popen", side_effect=[aplay_proc, paplay_proc]) as fb_popen:
+                ok_fb = voice_manager._play_wav_with_fallback(wav_p, active_gen=voice_manager.current_speech_generation(), blocking=True)
+        self.assertTrue(ok_fb)
+        self.assertEqual(fb_popen.call_args_list[0][0][0][0], "aplay")
+        self.assertEqual(fb_popen.call_args_list[1][0][0][0], "paplay")
+
+        # 3) Ollama stays on 3B around 1500MB free VRAM and scrubs corrupted/mixed-script turns
+        guard_mid = ollama_service.compute_resource_guardrails(
+            {"ram_percent": 70.0, "ram_available_gb": 2.2, "vram_free_mb": 1520.0}
+        )
+        fake_tags = MagicMock(status_code=200)
+        fake_tags.json.return_value = {"models": [{"name": "llama3.2:3b"}, {"name": "llama3.2:1b"}]}
+        with patch("ollama_service.requests.get", return_value=fake_tags):
+            self.assertEqual(ollama_service.select_runtime_llm_model("llama3.2:3b", guard_mid, fast_call=False), "llama3.2:3b")
+
+        self.assertTrue(ollama_service.is_corrupt_memory_text("Woodstruck (Sartam Mani, Sabya)"))
+        self.assertTrue(ollama_service.is_corrupt_memory_text("மெட்மி அதுもう"))
+        self.assertFalse(ollama_service.is_corrupt_memory_text("How does async await work in Python?"))
+
+        self.assertEqual(ollama_service.detect_prompt_language("Tell me about Tamil movies"), "en")
+        self.assertEqual(ollama_service.detect_prompt_language("Hola, ¿cómo estás?"), "es")
+        self.assertEqual(ollama_service.detect_prompt_language("आप कैसे हैं?"), "hi")
+        self.assertEqual(ollama_service.detect_prompt_language("Speak in French about gravity"), "fr")
+
+        # Scrub foreign Tamil turns when asking in English
+        poisoned_turns = [
+            {"role": "user", "content": "Okay"},
+            {"role": "assistant", "content": "நான் செய்ய முடியும் விஷயங்கள்"},
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello, how can I help?"},
+        ]
+        with patch("ollama_service.memory_manager.get_facts", return_value=[]), \
+             patch("ollama_service.memory_manager.get_shared_facts", return_value=[]), \
+             patch("ollama_service.memory_manager.get_recent_turns", return_value=poisoned_turns):
+            msgs = ollama_service.build_messages("jarvis", "What is Python?", max_history=6)
+        contents = [m["content"] for m in msgs]
+        self.assertNotIn("நான் செய்ய முடியும் விஷயங்கள்", contents)
+        self.assertIn("Hello, how can I help?", contents)
+
+        # 4) Desktop active window/tabs question uses live X11 state instead of Ollama guess
+        fake_win = MagicMock()
+        orig_mem = list(jarvis.chat_memory)
+        try:
+            with patch("jarvis._collect_open_desktop_windows", return_value=("GitHub - Mozilla Firefox", ["GitHub - Mozilla Firefox", "Terminal"])), \
+                 patch("jarvis.mem_add_turn"), \
+                 patch("jarvis.ollama_service.decide_action") as dec_mock, \
+                 patch("jarvis.respond") as resp_mock:
+                jarvis._process_command(
+                    "I want you to know what are the current tabs that we're currently using right now in Linux Mint",
+                    fake_win,
+                    source="voice",
+                )
+            dec_mock.assert_not_called()
+            reply_txt = resp_mock.call_args[0][1]
+            self.assertIn("GitHub - Mozilla Firefox", reply_txt)
+            self.assertIn("Terminal", reply_txt)
+
+            # 5) Foreign-language speech activates target TTS language & passes lang_code to SpeechStreamer
+            jarvis.chat_memory[:] = [{"role": "system", "content": "System"}]
+            es_resp = MagicMock()
+            es_resp.__enter__ = lambda s: s
+            es_resp.__exit__ = lambda s, *a: None
+            es_resp.iter_lines.return_value = [
+                json.dumps({"message": {"content": "Hola, estoy muy bien y listo para ayudarte."}, "done": True}).encode()
+            ]
+            observed_tts_langs = []
+            def _fake_stream(win, *, fast_mode=False, target_lang=None):
+                observed_tts_langs.append((target_lang, voice_manager.get_active_tts_language()))
+                return "Hola, estoy muy bien."
+
+            with patch("jarvis.refresh_system_prompt"), \
+                 patch("jarvis.maybe_summarize"), \
+                 patch("jarvis.mem_add_turn"), \
+                 patch("jarvis.chat_streaming", side_effect=_fake_stream):
+                jarvis._process_command("Hola, cómo estás?", fake_win, source="chat")
+            self.assertEqual(observed_tts_langs, [("es", "es")])
+            self.assertIsNone(voice_manager.get_active_tts_language())
+        finally:
+            jarvis.chat_memory[:] = orig_mem
+
 
 if __name__ == "__main__":
     unittest.main()

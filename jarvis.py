@@ -2895,6 +2895,87 @@ def _format_and_summarize_web_results(query, tool_res):
     return f"For {query}: {summary}"
 
 
+def _collect_open_desktop_windows():
+    """Return a clean deduplicated list of visible window/tab titles on Linux Mint X11."""
+    titles = []
+    seen = set()
+    active_info = {}
+    try:
+        active_info = skydive_engine.get_active_window_info() or {}
+    except Exception:
+        active_info = {}
+    active_title = str(active_info.get("title") or "").strip()
+    if active_title and active_title.lower() not in {"desktop", "xfdesktop", "jarvis ai control center"}:
+        seen.add(active_title.lower())
+        titles.append(active_title)
+
+    if os.environ.get("DISPLAY"):
+        if shutil.which("wmctrl"):
+            try:
+                out = subprocess.check_output(["wmctrl", "-l"], text=True, timeout=2, stderr=subprocess.DEVNULL)
+                for line in out.splitlines():
+                    parts = line.split(None, 3)
+                    if len(parts) == 4:
+                        title = parts[3].strip()
+                        low = title.lower()
+                        if title and low not in {"desktop", "xfdesktop", "top panel", "bottom panel"} and low not in seen:
+                            seen.add(low)
+                            titles.append(title)
+            except Exception:
+                pass
+        elif shutil.which("xdotool"):
+            try:
+                ids = subprocess.check_output(
+                    ["xdotool", "search", "--onlyvisible", "--name", ".+"],
+                    text=True, timeout=2, stderr=subprocess.DEVNULL,
+                ).splitlines()
+                for wid in ids[:20]:
+                    try:
+                        t = subprocess.check_output(
+                            ["xdotool", "getwindowname", wid.strip()],
+                            text=True, timeout=1, stderr=subprocess.DEVNULL,
+                        ).strip()
+                        low = t.lower()
+                        if t and low not in {"desktop", "xfdesktop"} and low not in seen:
+                            seen.add(low)
+                            titles.append(t)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+    return active_title, titles
+
+
+_DESKTOP_WINDOWS_QUERY_RE = re.compile(
+    r"\b(?:what|which|tell|show|list)\b.*\b(?:current|open|active|running)\b.*\b(?:tabs?|windows?|apps?|applications?)\b"
+    r"|\b(?:current|open)\s+(?:browser\s+)?tabs?\b.*\b(?:linux|mint|desktop|using|right\s+now|open)\b",
+    re.I,
+)
+
+
+def handle_desktop_context_question(window, command, norm):
+    """Answer questions about currently open desktop windows and active browser tabs directly
+    from Linux Mint X11 window state instead of letting the LLM hallucinate."""
+    if not _DESKTOP_WINDOWS_QUERY_RE.search(command or ""):
+        return False
+    active_title, titles = _collect_open_desktop_windows()
+    if not titles:
+        msg = "I checked your desktop, and no other visible application windows or browser tabs are open right now."
+    else:
+        shown = "; ".join(titles[:5])
+        more = f" and {len(titles) - 5} more" if len(titles) > 5 else ""
+        if active_title:
+            msg = f"Your active window is {active_title}. Currently open windows include: {shown}{more}."
+        else:
+            msg = f"Currently open windows include: {shown}{more}."
+    respond(window, msg, "Standby")
+    chat_memory.append({"role": "user", "content": command})
+    chat_memory.append({"role": "assistant", "content": msg})
+    mem_add_turn("user", command)
+    mem_add_turn("assistant", msg)
+    return True
+
+
 def handle_browser_followup_info(window, command, norm):
     """Handle follow-up requests like 'list the info here', 'i want answer in jarvis',
     or 'i search the info using the browser and i want answer in jarvis' by using the
@@ -3858,33 +3939,57 @@ def _clean_stream_display(text):
     return re.sub(r"\*\*|^\s*#{1,4}\s*", "", text or "", flags=re.M).strip()
 
 
-def chat_streaming(window, *, fast_mode=False):
+def chat_streaming(window, *, fast_mode=False, target_lang=None):
     """Stream the reply from Ollama on GPU; text grows live in the GUI and each finished
     sentence is queued to voice_manager.SpeechStreamer at a natural companion speaking pace."""
     full, speaking = "", False
     done_reason = ""
+    eff_lang = (target_lang or "en").strip().lower()
     guard = ollama_service.compute_resource_guardrails()
     active_model = ollama_service.select_runtime_llm_model(
         OLLAMA_MODEL, guard, fast_call=fast_mode
     )
-    base = 95 if fast_mode else 340
+    base = 120 if fast_mode else 360
+    if eff_lang not in ("en", "tanglish"):
+        base = max(base, 420)
     num_predict = min(personality_tokens(base, fast_mode), guard["max_predict"])
+    if eff_lang not in ("en", "tanglish"):
+        num_predict = max(num_predict, min(420, int(guard["max_predict"])))
     timeout = 20 if fast_mode else 45
     temp = 0.5 if fast_mode else (0.7 if current_personality() == "buddy" else 0.58)
     opts = ollama_service._gpu_ollama_options(
         guard, {"num_predict": num_predict, "temperature": temp, "num_ctx": guard["num_ctx"]}
     )
+    # Build per-turn clean message list so corrupted or stale foreign-script history cannot hijack this reply
+    send_msgs = []
+    for idx, m in enumerate(chat_memory):
+        content = m.get("content", "")
+        if idx > 0 and ollama_service.is_corrupt_memory_text(content):
+            continue
+        if idx > 0 and eff_lang == "en" and m.get("role") == "assistant" and isinstance(content, str) and ollama_service._NON_EN_SCRIPT_RE.search(content):
+            continue
+        send_msgs.append(dict(m))
+    if send_msgs:
+        lang_name = ollama_service._LANG_CODE_TO_NAME.get(eff_lang, "English")
+        if eff_lang == "en":
+            send_msgs[0]["content"] += "\nAlways reply accurately in clear English (never Tamil script unless explicitly asked)."
+        else:
+            send_msgs[0]["content"] += (
+                f"\nIMPORTANT: The user is conversing in {lang_name}. "
+                f"Reply accurately, naturally, and completely in {lang_name} using plain spoken sentences only, without cutting off mid-word."
+            )
     streamer = voice_manager.SpeechStreamer(
         persona_id="jarvis",
         voice_id=current_voice(),
         wav_path=TTS_WAV,
+        lang_code=None if eff_lang in ("en", "tanglish") else eff_lang,
     )
     try:
         with requests.post(
             OLLAMA_URL,
             json={
                 "model": active_model,
-                "messages": chat_memory,
+                "messages": send_msgs,
                 "stream": True,
                 "keep_alive": guard["keep_alive"],
                 "options": opts,
@@ -3912,7 +4017,7 @@ def chat_streaming(window, *, fast_mode=False):
                 if data.get("done"):
                     done_reason = str(data.get("done_reason") or "")
                     break
-                if fast_mode and len(full) > 220:
+                if fast_mode and eff_lang in ("en", "tanglish") and len(full) > 220:
                     break
 
         # If token budget ended mid-sentence on an explanation, cleanly finish the last thought
@@ -4126,8 +4231,12 @@ def mem_actions(since_ts, until_ts=None, limit=12):
 
 
 def mem_recent_turns(n=6):
-    rows = _q("SELECT role, content FROM turns ORDER BY id DESC LIMIT ?", (n,), fetch=True)
-    turns = [{"role": r, "content": c} for r, c in reversed(rows)]
+    rows = _q("SELECT role, content FROM turns ORDER BY id DESC LIMIT ?", (n * 3,), fetch=True)
+    turns = [
+        {"role": r, "content": c}
+        for r, c in reversed(rows)
+        if not ollama_service.is_corrupt_memory_text(c)
+    ][-n:]
     while turns and turns[0]["role"] != "user":
         turns.pop(0)
     return turns
@@ -4141,11 +4250,11 @@ def build_system_prompt():
         f"Current date and time: {now:%A %d %B %Y, %H:%M} (current year {now.year}). "
         f"Always use {now.year} as the current year and never guess or invent unverified current releases or news.",
     ]
-    facts = mem_facts()
+    facts = [f for f in mem_facts() if not ollama_service.is_corrupt_memory_text(f)]
     if facts:
         parts.append("Things the user asked you to remember: " + "; ".join(facts[-15:]) + ".")
     summary = mem_meta_get("summary")
-    if summary:
+    if summary and not ollama_service.is_corrupt_memory_text(summary):
         parts.append("Summary of your earlier conversations with the user: " + summary)
     recent = mem_actions(time.time() - 86400, limit=6)
     if recent:
@@ -4159,8 +4268,11 @@ def refresh_system_prompt():
 
 
 def bootstrap_memory():
-    """On startup: reload what happened before, so JARVIS continues instead of starting blank."""
+    """On startup: reload what happened before and scrub any corrupted summary artifacts."""
     mem_init()
+    stored_sum = mem_meta_get("summary")
+    if stored_sum and ollama_service.is_corrupt_memory_text(stored_sum):
+        mem_meta_set("summary", "")
     _load_persisted_browser_search()
     chat_memory[:] = [{"role": "system", "content": build_system_prompt()}] + mem_recent_turns(6)
 
@@ -5243,15 +5355,19 @@ _CALL_OFF_RE = re.compile(
 _LANG_SWITCH_ALIASES = {
     "auto": None, "multilingual": None, "automatic": None,
     "english": "en", "tamil": "ta", "hindi": "hi", "malayalam": "ml",
-    "telugu": "te", "kannada": "kn", "spanish": "es", "french": "fr",
-    "german": "de", "arabic": "ar", "japanese": "ja",
+    "telugu": "te", "kannada": "kn", "bengali": "bn", "marathi": "mr",
+    "gujarati": "gu", "punjabi": "pa", "spanish": "es", "french": "fr",
+    "german": "de", "italian": "it", "portuguese": "pt", "arabic": "ar",
+    "japanese": "ja", "korean": "ko", "chinese": "zh", "russian": "ru",
 }
 _LANG_SWITCH_RE = re.compile(
-    r"^(?:(?:hey\s+)?jarvis\s+)?(?:switch|change|set)\s+(?:the\s+)?(?:speech|voice|whisper|stt|recognition)?\s*language\s+to\s+([a-z]+)$"
+    r"^(?:(?:hey\s+)?jarvis\s+)?(?:switch|change|set)\s+(?:the\s+)?(?:speech|voice|whisper|stt|recognition|response|reply)?\s*language\s+to\s+([a-z]+)$"
     r"|^(?:(?:hey\s+)?jarvis\s+)?(?:use|enable)\s+(auto|multilingual|automatic)\s+language$",
     re.I,
 )
 _runtime_stt_language = {"lang": WHISPER_LANGUAGE}
+_last_stt_language = {"lang": None, "prob": 0.0}
+_preferred_reply_language = {"lang": None}
 
 
 def handle_language_command(window, norm):
@@ -5263,6 +5379,8 @@ def handle_language_command(window, norm):
         return False
     lang_code = _LANG_SWITCH_ALIASES[key]
     _runtime_stt_language["lang"] = lang_code
+    _preferred_reply_language["lang"] = None if lang_code in (None, "en") else lang_code
+    voice_manager.set_active_tts_language(_preferred_reply_language["lang"])
     label = "auto-detect multilingual" if lang_code is None else key.capitalize()
     respond(window, f"Speech language set to {label}.", "Standby")
     return True
@@ -5758,6 +5876,9 @@ def _process_command(command, window, source="voice"):
     elif handle_browser_followup_info(window, command, norm):
         pass
 
+    elif handle_desktop_context_question(window, command, norm):
+        pass
+
     elif handle_live_info_lookup(window, command, norm):
         pass
 
@@ -5806,6 +5927,22 @@ def _process_command(command, window, source="voice"):
             if len(stripped) >= 2:
                 user_query = re.sub(r"\b(fast|quick|quickly|hurry|short|brief|shortly)\b", "", command, flags=re.I).strip()
 
+        stt_hint = (
+            _last_stt_language.get("lang")
+            if (source == "voice" and float(_last_stt_language.get("prob") or 0.0) >= 0.55)
+            else None
+        )
+        detected_lang = ollama_service.detect_prompt_language(user_query, stt_lang=stt_hint)
+        if detected_lang != "en":
+            reply_lang = detected_lang
+        elif _preferred_reply_language.get("lang") and not re.search(r"\benglish\b", norm):
+            reply_lang = _preferred_reply_language["lang"]
+        else:
+            reply_lang = "en"
+        tts_lang = None if reply_lang in ("en", "tanglish") else reply_lang
+        prev_tts_lang = voice_manager.get_active_tts_language()
+        voice_manager.set_active_tts_language(tts_lang)
+
         ui_status(window, "Thinking...")
         refresh_system_prompt()
         net_allowed = (access_level() == "FULL") or (not network_permission.is_offline_mode())
@@ -5819,83 +5956,88 @@ def _process_command(command, window, source="voice"):
             screen_summary = skydive_engine.screen_watcher.get_latest_context().get("summary", "")
         screen_ctx = f" Live desktop context: {screen_summary}." if screen_summary else ""
         extra_ctx = f"Active personality mode: {current_personality()}. Current date/time: {datetime.datetime.now():%A %d %B %Y, %H:%M}. {net_ctx}{screen_ctx}"
-        if is_ctx_ack or _might_need_tool(user_query):
-            decision = ollama_service.decide_action("jarvis", user_query, extra_system_context=extra_ctx)
-        else:
-            decision = {"mode": "chat", "tool": None, "args": {}, "reply": "", "fallback": True}
-
-        if decision.get("mode") == "tool_call" and decision.get("tool"):
-            tool_name = decision["tool"]
-            tool_args = decision.get("args") or {}
-            ui_status(window, "Working...")
-
-            tool_res = tool_registry.execute_tool("jarvis", tool_name, tool_args, confirm_cb=_ui_confirm_cb)
-            if tool_name == "write_file" and tool_res.get("status") == "success" and tool_res.get("filepath"):
-                _last_created_file.update({
-                    "path": tool_res["filepath"],
-                    "folder": os.path.dirname(tool_res["filepath"]),
-                    "content": str(tool_args.get("content", "")),
-                })
-            if tool_name in ("web_search_permission", "open_website") and tool_res.get("open_browser_url"):
-                open_url_browser(tool_res["open_browser_url"], slot=tool_res.get("slot", "search"), new_tab=False)
-            if tool_name == "install_package":
-                status_line = tool_res.get("message") or f"Package status: {tool_res.get('status', 'done')}"
-                ui_message(window, "jarvis", f"[{tool_name}] {status_line}")
-            elif tool_res.get("output"):
-                out_str = str(tool_res["output"])
-                if tool_name == "run_command" and any(k in str(tool_args.get("command", "")).lower() for k in ("pip ", "apt ", "apt-get ")):
-                    ui_message(window, "jarvis", f"[{tool_name}] {tool_res.get('message', 'Completed.')}")
-                else:
-                    ui_message(window, "jarvis", f"[{tool_name}]\n{out_str[:800]}")
-            reply = ollama_service.summarize_tool_result("jarvis", user_query, tool_name, tool_res, model_override=OLLAMA_MODEL)
-            chat_memory.append({"role": "user", "content": user_query})
-            chat_memory.append({"role": "assistant", "content": reply})
-            mem_add_turn("user", user_query)
-            mem_add_turn("assistant", reply)
-            respond(window, reply, "Standby")
-            maybe_summarize()
-            while len(chat_memory) > 11:
-                del chat_memory[1:3]
-            return
-
-        if decision.get("mode") == "clarify" and decision.get("reply"):
-            clarify_msg = decision["reply"]
-            chat_memory.append({"role": "user", "content": user_query})
-            chat_memory.append({"role": "assistant", "content": clarify_msg})
-            mem_add_turn("user", user_query)
-            mem_add_turn("assistant", clarify_msg)
-            respond(window, clarify_msg, "Listening...", log=False)
-            return
-
-        if decision.get("mode") == "chat" and decision.get("reply") and not decision.get("fallback"):
-            reply = decision["reply"]
-            chat_memory.append({"role": "user", "content": user_query})
-            chat_memory.append({"role": "assistant", "content": reply})
-            mem_add_turn("user", user_query)
-            mem_add_turn("assistant", reply)
-            respond(window, reply, "Standby", log=False)
-            maybe_summarize()
-            while len(chat_memory) > 11:
-                del chat_memory[1:3]
-            return
-
-        chat_memory.append({"role": "user", "content": user_query})
         try:
-            reply = chat_streaming(window, fast_mode=fast_mode) or "Done."
-            chat_memory.append({"role": "assistant", "content": reply})
-            mem_add_turn("user", user_query)
-            mem_add_turn("assistant", reply)
-            maybe_summarize()
-            while len(chat_memory) > 11:
-                del chat_memory[1:3]  # drop the oldest user+assistant PAIR, keep the system prompt
-        except RuntimeError as e:  # Ollama answered with an error (e.g. model not pulled)
-            chat_memory.pop()
-            print(f"Ollama error: {e}")
-            respond(window, f"I ran into a model error: {e}", "Error", log=False)
-        except Exception as e:
-            chat_memory.pop()  # drop the unanswered user message
-            print(f"Connection Error: {e}")
-            respond(window, "I couldn't reach Ollama right now. Please make sure ollama serve is running.", "Disconnected", log=False)
+            if is_ctx_ack or _might_need_tool(user_query):
+                decision = ollama_service.decide_action(
+                    "jarvis", user_query, extra_system_context=extra_ctx, stt_lang=stt_hint
+                )
+            else:
+                decision = {"mode": "chat", "tool": None, "args": {}, "reply": "", "fallback": True}
+
+            if decision.get("mode") == "tool_call" and decision.get("tool"):
+                tool_name = decision["tool"]
+                tool_args = decision.get("args") or {}
+                ui_status(window, "Working...")
+
+                tool_res = tool_registry.execute_tool("jarvis", tool_name, tool_args, confirm_cb=_ui_confirm_cb)
+                if tool_name == "write_file" and tool_res.get("status") == "success" and tool_res.get("filepath"):
+                    _last_created_file.update({
+                        "path": tool_res["filepath"],
+                        "folder": os.path.dirname(tool_res["filepath"]),
+                        "content": str(tool_args.get("content", "")),
+                    })
+                if tool_name in ("web_search_permission", "open_website") and tool_res.get("open_browser_url"):
+                    open_url_browser(tool_res["open_browser_url"], slot=tool_res.get("slot", "search"), new_tab=False)
+                if tool_name == "install_package":
+                    status_line = tool_res.get("message") or f"Package status: {tool_res.get('status', 'done')}"
+                    ui_message(window, "jarvis", f"[{tool_name}] {status_line}")
+                elif tool_res.get("output"):
+                    out_str = str(tool_res["output"])
+                    if tool_name == "run_command" and any(k in str(tool_args.get("command", "")).lower() for k in ("pip ", "apt ", "apt-get ")):
+                        ui_message(window, "jarvis", f"[{tool_name}] {tool_res.get('message', 'Completed.')}")
+                    else:
+                        ui_message(window, "jarvis", f"[{tool_name}]\n{out_str[:800]}")
+                reply = ollama_service.summarize_tool_result("jarvis", user_query, tool_name, tool_res, model_override=OLLAMA_MODEL)
+                chat_memory.append({"role": "user", "content": user_query})
+                chat_memory.append({"role": "assistant", "content": reply})
+                mem_add_turn("user", user_query)
+                mem_add_turn("assistant", reply)
+                respond(window, reply, "Standby")
+                maybe_summarize()
+                while len(chat_memory) > 11:
+                    del chat_memory[1:3]
+                return
+
+            if decision.get("mode") == "clarify" and decision.get("reply"):
+                clarify_msg = decision["reply"]
+                chat_memory.append({"role": "user", "content": user_query})
+                chat_memory.append({"role": "assistant", "content": clarify_msg})
+                mem_add_turn("user", user_query)
+                mem_add_turn("assistant", clarify_msg)
+                respond(window, clarify_msg, "Listening...", log=False)
+                return
+
+            if decision.get("mode") == "chat" and decision.get("reply") and not decision.get("fallback"):
+                reply = decision["reply"]
+                chat_memory.append({"role": "user", "content": user_query})
+                chat_memory.append({"role": "assistant", "content": reply})
+                mem_add_turn("user", user_query)
+                mem_add_turn("assistant", reply)
+                respond(window, reply, "Standby", log=False)
+                maybe_summarize()
+                while len(chat_memory) > 11:
+                    del chat_memory[1:3]
+                return
+
+            chat_memory.append({"role": "user", "content": user_query})
+            try:
+                reply = chat_streaming(window, fast_mode=fast_mode, target_lang=reply_lang) or "Done."
+                chat_memory.append({"role": "assistant", "content": reply})
+                mem_add_turn("user", user_query)
+                mem_add_turn("assistant", reply)
+                maybe_summarize()
+                while len(chat_memory) > 11:
+                    del chat_memory[1:3]  # drop the oldest user+assistant PAIR, keep the system prompt
+            except RuntimeError as e:  # Ollama answered with an error (e.g. model not pulled)
+                chat_memory.pop()
+                print(f"Ollama error: {e}")
+                respond(window, f"I ran into a model error: {e}", "Error", log=False)
+            except Exception as e:
+                chat_memory.pop()  # drop the unanswered user message
+                print(f"Connection Error: {e}")
+                respond(window, "I couldn't reach Ollama right now. Please make sure ollama serve is running.", "Disconnected", log=False)
+        finally:
+            voice_manager.set_active_tts_language(prev_tts_lang)
 
 
 # --------------------------------------------------------------- backend ----
@@ -6021,7 +6163,7 @@ def transcribe_audio(whisper_model, audio_input, beam_size=None):
     )
     for _ in range(2):
         try:
-            segments, _ = whisper_model.transcribe(norm_audio, **kwargs)
+            segments, info = whisper_model.transcribe(norm_audio, **kwargs)
             break
         except TypeError as exc:
             msg = str(exc)
@@ -6032,7 +6174,9 @@ def transcribe_audio(whisper_model, audio_input, beam_size=None):
             else:
                 raise
     else:
-        segments, _ = whisper_model.transcribe(norm_audio, **kwargs)
+        segments, info = whisper_model.transcribe(norm_audio, **kwargs)
+    _last_stt_language["lang"] = getattr(info, "language", None)
+    _last_stt_language["prob"] = float(getattr(info, "language_probability", 0.0) or 0.0)
     parts = []
     for seg in segments:
         no_sp = getattr(seg, "no_speech_prob", 0.0)
