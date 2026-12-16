@@ -576,19 +576,29 @@ def _extract_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _format_tool_catalog(specs: Dict[str, Dict[str, Any]]) -> str:
+def _format_tool_catalog(specs: Dict[str, Dict[str, Any]], compact: bool = False) -> str:
     if not specs:
         return "No tools are currently enabled; always choose mode 'chat'."
     lines = []
     for name, spec in specs.items():
         arg_parts = []
         for aname, arules in spec.get("args", {}).items():
-            req = "required" if arules.get("required") else "optional"
             enum_vals = arules.get("enum")
-            t_str = "/".join(enum_vals) if enum_vals else arules.get("type", "str")
-            arg_parts.append(f"{aname}: {t_str} ({req})")
-        args_desc = ", ".join(arg_parts) if arg_parts else "none"
-        lines.append(f"- {name}: {spec.get('description', '')} Args: [{args_desc}]")
+            if compact:
+                req_mark = "*" if arules.get("required") else ""
+                type_hint = f":{'/'.join(enum_vals)}" if enum_vals else ""
+                arg_parts.append(f"{aname}{req_mark}{type_hint}")
+            else:
+                req = "required" if arules.get("required") else "optional"
+                t_str = "/".join(enum_vals) if enum_vals else arules.get("type", "str")
+                arg_parts.append(f"{aname}: {t_str} ({req})")
+        if compact:
+            args_desc = ", ".join(arg_parts)
+            desc = (spec.get("description") or "").split(".")[0].strip()
+            lines.append(f"- {name}({args_desc}): {desc}")
+        else:
+            args_desc = ", ".join(arg_parts) if arg_parts else "none"
+            lines.append(f"- {name}: {spec.get('description', '')} Args: [{args_desc}]")
     return "\n".join(lines)
 
 
@@ -601,6 +611,29 @@ _NON_PACKAGE_WORDS = {
     "update", "upgrade", "jarvis", "learning", "learn", "speed", "faster",
     "improve", "improvement", "memory", "ai", "assistant", "voice", "whisper",
 }
+
+
+def _is_package_mentioned_in_prompt(pkg: str, prompt: str) -> bool:
+    """Verify the proposed install package (or a known alias) actually appears in the user prompt."""
+    low_prompt = (prompt or "").lower()
+    low_pkg = (pkg or "").strip().lower()
+    if not low_pkg or not low_prompt:
+        return False
+    prompt_tokens = set(re.findall(r"[a-z0-9][a-z0-9_.+-]*", low_prompt))
+    candidates = {low_pkg}
+    for prefix in ("python3-", "python-"):
+        if low_pkg.startswith(prefix):
+            candidates.add(low_pkg[len(prefix):])
+    if low_pkg.endswith(".io"):
+        candidates.add(low_pkg[:-3])
+    for alias_map in (
+        getattr(tool_registry, "_PIP_PACKAGE_ALIASES", {}),
+        getattr(tool_registry, "_APT_PACKAGE_ALIASES", {}),
+    ):
+        for alias, target in alias_map.items():
+            if target == low_pkg:
+                candidates.add(alias)
+    return any(c in prompt_tokens or re.search(rf"(?<![a-z0-9]){re.escape(c)}(?![a-z0-9])", low_prompt) for c in candidates)
 
 
 _EXPLICIT_TAMIL_RE = re.compile(
@@ -639,7 +672,9 @@ def decide_action(
     pid = (persona_id or "jarvis").lower().strip()
     p = persona_manager.get_persona(pid) or persona_manager.get_persona("jarvis")
     specs = tool_registry.get_tool_specs(p.id)
-    catalog_text = _format_tool_catalog(specs)
+    guard = compute_resource_guardrails()
+    compact_mode = guard["num_ctx"] <= 1024
+    catalog_text = _format_tool_catalog(specs, compact=compact_mode)
 
     target_lang = detect_prompt_language(prompt, stt_lang=stt_lang)
     lang_name = _LANG_CODE_TO_NAME.get(target_lang, "English")
@@ -658,25 +693,40 @@ def decide_action(
         )
 
     now = datetime.datetime.now()
-    decision_instructions = (
-        "\n\nYou must output ONLY a single valid JSON object matching this schema:\n"
-        '{"mode": "chat" | "tool_call" | "clarify", "tool": string | null, "args": object, "reply": string}\n'
-        "Rules:\n"
-        f"1. Use mode 'chat' for normal conversation, brainstorming, translations, explanations, or questions about improving JARVIS, speed, learning, or coding help. {lang_rule} Speak like cinematic JARVIS—warm, calm, composed companion: give accurate, clear, complete answers in 1 to 3 crisp sentences (plain text, no markdown, no rambling or mid-word truncation, and no formal titles).\n"
-        f"2. Use mode 'tool_call' ONLY when the user explicitly requests an action (check system vitals, web search when internet/FULL access is enabled, capture/read the desktop screen via screen_vision, create/write a text file via write_file, read/check a file, git status, manage tasks/notes, run a command, or install a specifically named package). For current/today releases, theatre movies right now, or live {now.year} info (including Tanglish like 'ippo enna padam release aayirukku'), choose tool 'web_search_permission' instead of guessing.\n"
-        "3. STRICT RULE for 'install_package': ONLY choose 'install_package' when the user explicitly names a concrete software or package name to install (for example 'install htop', 'install node', 'pip install requests'). General talk about improving JARVIS, learning, or speed MUST use mode 'chat' (or 'clarify' if they asked to install something without naming what).\n"
-        "4. Use mode 'clarify' if the user wants an install/command/file action but a package name, path, or intent is missing or ambiguous. Ask one brief plain-text question in 'reply'.\n"
-        "5. Never invent tool names or arguments (never set cwd to '/' or pass GUI app phrases like 'new terminal' to run_command). For tools with no arguments (like system_vitals), pass args: {}.\n"
-        "6. NEVER claim you created, wrote, saved, executed, or searched anything unless you emit a real tool_call for it.\n"
-        f"Permitted tools for {p.name}:\n{catalog_text}"
-    )
+    if compact_mode:
+        decision_instructions = (
+            "\n\nOutput ONLY one valid JSON object: "
+            '{"mode": "chat" | "tool_call" | "clarify", "tool": string | null, "args": object, "reply": string}\n'
+            f"1. 'chat': normal conversation, explanations, or general talk. {lang_rule} Reply in 1-3 crisp plain-text sentences (no markdown).\n"
+            f"2. 'tool_call': ONLY for explicit actions (vitals, web search, screen_vision, write_file, read/check file, git, tasks/notes, command, named package install). For current/today/{now.year} info or Tanglish like 'ippo enna padam release aayirukku', use 'web_search_permission'.\n"
+            "3. 'install_package': ONLY when user explicitly names the exact package (never invent a package name). If no package is named, use 'clarify'.\n"
+            "4. 'clarify': when an action/install/command/file lacks a package name or path; ask one brief question in 'reply'.\n"
+            "5. Never invent tool names/args (pass args: {} when none). Never claim you ran/saved/searched without emitting a tool_call.\n"
+            f"Permitted tools for {p.name}:\n{catalog_text}"
+        )
+    else:
+        decision_instructions = (
+            "\n\nYou must output ONLY a single valid JSON object matching this schema:\n"
+            '{"mode": "chat" | "tool_call" | "clarify", "tool": string | null, "args": object, "reply": string}\n'
+            "Rules:\n"
+            f"1. Use mode 'chat' for normal conversation, brainstorming, translations, explanations, or questions about improving JARVIS, speed, learning, or coding help. {lang_rule} Speak like cinematic JARVIS—warm, calm, composed companion: give accurate, clear, complete answers in 1 to 3 crisp sentences (plain text, no markdown, no rambling or mid-word truncation, and no formal titles).\n"
+            f"2. Use mode 'tool_call' ONLY when the user explicitly requests an action (check system vitals, web search when internet/FULL access is enabled, capture/read the desktop screen via screen_vision, create/write a text file via write_file, read/check a file, git status, manage tasks/notes, run a command, or install a specifically named package). For current/today releases, theatre movies right now, or live {now.year} info (including Tanglish like 'ippo enna padam release aayirukku'), choose tool 'web_search_permission' instead of guessing.\n"
+            "3. STRICT RULE for 'install_package': ONLY choose 'install_package' when the user explicitly names a concrete software or package name to install (never invent a package name if none was stated). General talk about improving JARVIS, learning, or speed MUST use mode 'chat' (or 'clarify' if they asked to install something without naming what).\n"
+            "4. Use mode 'clarify' if the user wants an install/command/file action but a package name, path, or intent is missing or ambiguous. Ask one brief plain-text question in 'reply'.\n"
+            "5. Never invent tool names or arguments (never set cwd to '/' or pass GUI app phrases like 'new terminal' to run_command). For tools with no arguments (like system_vitals), pass args: {}.\n"
+            "6. NEVER claim you created, wrote, saved, executed, or searched anything unless you emit a real tool_call for it.\n"
+            f"Permitted tools for {p.name}:\n{catalog_text}"
+        )
     if extra_system_context:
         decision_instructions += f"\n\nContext:\n{extra_system_context.strip()}"
 
-    messages = build_messages(p.id, prompt, max_history=max_history, target_lang=target_lang)
+    eff_history = min(max_history, 4) if compact_mode else max_history
+    messages = build_messages(p.id, prompt, max_history=eff_history, target_lang=target_lang)
+    if compact_mode and p.system_prompt in messages[0]["content"]:
+        short_persona = f"You are {p.name}, {p.title} ({', '.join(p.personality_traits[:3])})."
+        messages[0]["content"] = messages[0]["content"].replace(p.system_prompt, short_persona, 1)
     messages[0]["content"] += decision_instructions
 
-    guard = compute_resource_guardrails()
     model = select_runtime_llm_model(model_override or DEFAULT_MODEL, guard)
     payload = {
         "model": model,
@@ -709,8 +759,17 @@ def decide_action(
             if isinstance(tool_name, str) and tool_name in specs:
                 if tool_name == "install_package":
                     pkg = str(args.get("package") or "").strip().lower()
-                    if (not pkg or pkg in _NON_PACKAGE_WORDS or not _INSTALL_INTENT_RE.search(prompt or "")):
+                    has_install_intent = bool(_INSTALL_INTENT_RE.search(prompt or ""))
+                    if not has_install_intent:
                         return {"mode": "chat", "tool": None, "args": {}, "reply": reply, "fallback": True}
+                    if not pkg or pkg in _NON_PACKAGE_WORDS or not _is_package_mentioned_in_prompt(pkg, prompt or ""):
+                        return {
+                            "mode": "clarify",
+                            "tool": None,
+                            "args": {},
+                            "reply": "Which package would you like me to install?",
+                            "fallback": False,
+                        }
                 return {
                     "mode": "tool_call",
                     "tool": tool_name,
@@ -730,7 +789,7 @@ def decide_action(
                 "fallback": False,
             }
 
-        return {"mode": "chat", "tool": None, "args": {}, "reply": reply, "fallback": False}
+        return {"mode": "chat", "tool": None, "args": {}, "reply": reply, "fallback": not bool(reply)}
 
     except requests.exceptions.ConnectionError:
         return {
@@ -834,7 +893,7 @@ def respond_with_tools(
         }
 
     reply = decision.get("reply") or ""
-    if decision.get("fallback") and not reply:
+    if decision.get("mode") == "chat" and not reply:
         reply = generate_chat(pid, prompt, model_override=model_override)
         return {"mode": "chat", "tool": None, "args": {}, "tool_result": None, "reply": reply}
 

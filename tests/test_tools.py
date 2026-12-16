@@ -431,6 +431,49 @@ class TestOllamaStructuredDecisions(unittest.TestCase):
             self.assertEqual(blocked.get("status"), "error")
             self.assertEqual(blocked.get("error_code"), "PROTECTED_PATH")
 
+    def test_decide_action_compact_prompt_under_elevated_vram_and_install_clarify(self):
+        # Under elevated pressure (num_ctx=1024), decide_action must compact its system prompt
+        # so Ollama doesn't truncate it into '{}' while keeping date/language rules intact.
+        elevated_resp = MagicMock(status_code=200)
+        elevated_resp.json.return_value = {
+            "message": {"content": '{"mode": "chat", "tool": null, "args": {}, "reply": "All good."}'}
+        }
+        with patch("ollama_service.get_resource_snapshot", return_value={"ram_percent": 45.0, "ram_available_gb": 4.2, "vram_free_mb": 2600.0}), \
+             patch("ollama_service.requests.post", return_value=elevated_resp) as normal_post:
+            ollama_service.decide_action("jarvis", "Tell me about decorators")
+        normal_sys = normal_post.call_args[1]["json"]["messages"][0]["content"]
+
+        with patch("ollama_service.get_resource_snapshot", return_value={"ram_percent": 70.0, "ram_available_gb": 2.1, "vram_free_mb": 1450.0}), \
+             patch("ollama_service.requests.post", return_value=elevated_resp) as post_mock:
+            dec = ollama_service.decide_action("jarvis", "Tell me about decorators")
+        self.assertEqual(dec["mode"], "chat")
+        self.assertEqual(dec["reply"], "All good.")
+        sent_sys = post_mock.call_args[1]["json"]["messages"][0]["content"]
+        self.assertLess(len(sent_sys), len(normal_sys) - 1500)
+        self.assertIn("ippo enna padam release aayirukku", sent_sys.lower())
+
+        # Hallucinated or dummy package on an install request without a package name must clarify
+        for bogus_pkg in ("htop", "package", ""):
+            hallucinated = MagicMock(status_code=200)
+            hallucinated.json.return_value = {
+                "message": {"content": f'{{"mode": "tool_call", "tool": "install_package", "args": {{"package": "{bogus_pkg}", "manager": "pip"}}, "reply": ""}}'}
+            }
+            with patch("ollama_service.requests.post", return_value=hallucinated):
+                clarify_dec = ollama_service.decide_action("jarvis", "Please install that package for me.")
+            self.assertEqual(clarify_dec["mode"], "clarify")
+            self.assertIsNone(clarify_dec["tool"])
+
+        # Empty chat reply sets fallback=True and respond_with_tools falls back to generate_chat
+        empty_chat = MagicMock(status_code=200)
+        empty_chat.json.return_value = {
+            "message": {"content": '{"mode": "chat", "tool": null, "args": {}, "reply": ""}'}
+        }
+        with patch("ollama_service.requests.post", return_value=empty_chat), \
+             patch("ollama_service.generate_chat", return_value="Fallback companion answer.") as gen_mock:
+            res = ollama_service.respond_with_tools("jarvis", "Explain CPU cache")
+        gen_mock.assert_called_once()
+        self.assertEqual(res["reply"], "Fallback companion answer.")
+
 
 if __name__ == "__main__":
     unittest.main()
