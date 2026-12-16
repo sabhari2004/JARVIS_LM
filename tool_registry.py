@@ -7,9 +7,11 @@ Enforces strict persona-level permissions, input validation, and real system tel
 import os
 import re
 import sys
+import html as _html
 import json
 import time
 import shlex
+import shutil
 import difflib
 import subprocess
 import urllib.parse
@@ -20,6 +22,7 @@ from typing import Dict, Any, List, Optional, Callable, Tuple
 import persona_manager
 import memory_manager
 import network_permission
+import security_redaction
 
 CONFIG_DIR = persona_manager.get_config_dir()
 TASKS_FILE = os.path.join(CONFIG_DIR, "tasks.json")
@@ -106,6 +109,99 @@ def tool_note_taker(action: str, title: str = "", content: str = "") -> Dict[str
         return {"status": "error", "message": f"Note '{title}' not found."}
 
     return {"status": "error", "message": f"Unknown note action '{action}'"}
+
+
+_WRITE_BLOCKED_PREFIXES = (
+    "/dev/", "/proc/", "/sys/", "/etc/", "/boot/", "/usr/", "/bin/", "/sbin/", "/lib/", "/var/", "/root/",
+)
+
+
+def _default_document_path(base_dir: str, stem: str = "jarvis_document", ext: str = ".txt") -> str:
+    os.makedirs(base_dir, exist_ok=True)
+    cand = os.path.join(base_dir, f"{stem}{ext}")
+    if not os.path.exists(cand):
+        return cand
+    idx = 2
+    while os.path.exists(os.path.join(base_dir, f"{stem}_{idx}{ext}")):
+        idx += 1
+    return os.path.join(base_dir, f"{stem}_{idx}{ext}")
+
+
+def _is_protected_write_path(real_path: str) -> bool:
+    if any(real_path == p.rstrip("/") or real_path.startswith(p) for p in _WRITE_BLOCKED_PREFIXES):
+        return True
+    home = os.path.realpath(os.path.expanduser("~"))
+    if real_path == home or real_path.startswith(home + os.sep):
+        rel = os.path.relpath(real_path, home)
+        if any(part.startswith(".") and part != "." for part in rel.split(os.sep)):
+            return True
+    return False
+
+
+def tool_write_file(
+    filepath: str = "",
+    content: str = "",
+    filename: str = "",
+    mode: str = "overwrite",
+) -> Dict[str, Any]:
+    """Create or write a UTF-8 text file/document on disk at a safe user or workspace path."""
+    docs_dir = os.path.expanduser("~/Documents")
+    if not os.path.isdir(docs_dir):
+        docs_dir = REPO_DIR
+
+    raw_target = (filepath or "").strip() or (filename or "").strip()
+    if not raw_target:
+        target_path = os.path.realpath(_default_document_path(docs_dir))
+    else:
+        expanded = os.path.expanduser(raw_target)
+        if os.path.isabs(expanded):
+            target_path = os.path.realpath(expanded)
+        elif "/" in raw_target or "\\" in raw_target:
+            target_path = os.path.realpath(os.path.join(os.path.expanduser("~"), raw_target.lstrip("/\\")))
+        else:
+            clean_name = "".join(c for c in raw_target if c.isalnum() or c in (" ", "_", "-", ".")).strip().replace(" ", "_")
+            if not clean_name:
+                return {"status": "error", "error_code": "INVALID_ARGS", "message": "Filename must contain letters or numbers."}
+            if "." not in clean_name:
+                clean_name += ".txt"
+            target_path = os.path.realpath(os.path.join(docs_dir, clean_name))
+
+    if _is_protected_write_path(target_path):
+        return {
+            "status": "error",
+            "error_code": "PROTECTED_PATH",
+            "message": f"Refusing to write to protected or hidden system path '{target_path}'.",
+        }
+
+    home = os.path.realpath(os.path.expanduser("~"))
+    if not (target_path.startswith(home + os.sep) or target_path.startswith("/tmp/")):
+        return {
+            "status": "error",
+            "error_code": "PROTECTED_PATH",
+            "message": f"Refusing to write outside home/tmp directories: '{target_path}'.",
+        }
+
+    text = "" if content is None else str(content)
+    open_mode = "a" if (mode or "overwrite").lower() == "append" else "w"
+    try:
+        os.makedirs(os.path.dirname(target_path), exist_ok=True)
+        with open(target_path, open_mode, encoding="utf-8") as f:
+            if open_mode == "a" and os.path.getsize(target_path) > 0 and text and not text.startswith("\n"):
+                f.write("\n")
+            f.write(text)
+        return {
+            "status": "success",
+            "filepath": target_path,
+            "filename": os.path.basename(target_path),
+            "bytes_written": len(text.encode("utf-8")),
+            "message": f"Created and wrote file at {target_path}.",
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "error_code": "WRITE_FAILED",
+            "message": f"Could not write file '{target_path}': {e}",
+        }
 
 
 # ---------------------------------------------------------------- Developer Tools (KAREN) ----
@@ -195,6 +291,83 @@ def tool_git_status(repo_dir: str = "/home/sabhari/JARVIS") -> Dict[str, Any]:
         }
     except Exception as e:
         return {"status": "error", "message": f"Git inspection failed: {e}"}
+
+
+def tool_inspect_directory(dirpath: str = "/home/sabhari/JARVIS", max_entries: int = 40) -> Dict[str, Any]:
+    """Safely list files and subdirectories inside an allowed local workspace folder for KAREN."""
+    target = os.path.realpath(os.path.expanduser(dirpath or REPO_DIR))
+    if not os.path.isdir(target):
+        return {"status": "error", "error_code": "NOT_FOUND", "message": f"Directory not found: {dirpath}"}
+    limit = max(1, min(int(max_entries or 40), 200))
+    items = []
+    for entry in sorted(os.listdir(target))[:limit]:
+        full = os.path.join(target, entry)
+        items.append({"name": entry, "type": "dir" if os.path.isdir(full) else "file"})
+    return {
+        "status": "success",
+        "directory": target,
+        "count": len(items),
+        "entries": items,
+        "message": f"Listed {len(items)} items in {os.path.basename(target) or target}.",
+    }
+
+
+def tool_read_log(log_path: str = "", max_lines: int = 30) -> Dict[str, Any]:
+    """Read tail lines of a local audit/application log file safely."""
+    target = os.path.realpath(os.path.expanduser(log_path)) if (log_path or "").strip() else network_permission.AUDIT_LOG
+    if not os.path.exists(target) or not os.path.isfile(target):
+        return {"status": "success", "path": target, "lines": [], "message": "Log file is empty or not created yet."}
+    limit = max(1, min(int(max_lines or 30), 200))
+    with open(target, "r", encoding="utf-8", errors="replace") as f:
+        lines = [line.rstrip("\n") for line in f.readlines()[-limit:]]
+    return {"status": "success", "path": target, "lines": lines, "message": f"Read {len(lines)} lines from {os.path.basename(target)}."}
+
+
+def tool_system_diagnostic() -> Dict[str, Any]:
+    """Run a non-destructive Python/Ollama/voice diagnostic check for KAREN."""
+    vitals = tool_system_vitals()
+    git_res = tool_git_status(REPO_DIR)
+    piper_found = bool(shutil.which("piper") or os.path.exists("/home/sabhari/JARVIS/venv/bin/piper"))
+    return {
+        "status": "success",
+        "python": sys.version.split()[0],
+        "git_branch": git_res.get("branch", "unknown"),
+        "git_clean": git_res.get("clean"),
+        "ram_percent": vitals.get("ram_percent"),
+        "cpu_percent": vitals.get("cpu_percent"),
+        "piper_available": piper_found,
+        "offline_lock": network_permission.is_offline_mode(),
+        "message": (
+            f"Diagnostics OK: Python {sys.version.split()[0]}, RAM {vitals.get('ram_percent')}%, "
+            f"CPU {vitals.get('cpu_percent')}%, branch {git_res.get('branch', 'unknown')}, "
+            f"Piper {'ready' if piper_found else 'missing'}."
+        ),
+    }
+
+
+def tool_network_status() -> Dict[str, Any]:
+    """Report current offline-lock posture and remembered session approvals for EDITH."""
+    offline = network_permission.is_offline_mode()
+    approvals = network_permission.get_session_approvals()
+    return {
+        "status": "success",
+        "offline_lock": offline,
+        "session_approvals": approvals,
+        "message": f"Network lock is {'ENABLED (strict offline)' if offline else 'UNLOCKED'}; {len(approvals)} session approvals active.",
+    }
+
+
+def tool_permission_review() -> Dict[str, Any]:
+    """Summarize recent permission audit events and active session approvals for EDITH."""
+    audit = tool_security_audit(max_lines=15)
+    approvals = network_permission.get_session_approvals()
+    return {
+        "status": "success",
+        "offline_lock": network_permission.is_offline_mode(),
+        "session_approvals": approvals,
+        "recent_events": audit.get("entries", []),
+        "message": f"Reviewed {len(audit.get('entries', []))} audit events and {len(approvals)} session approvals.",
+    }
 
 
 # ---------------------------------------------------------------- Security & Systems (EDITH) ----
@@ -511,6 +684,13 @@ def tool_run_command(
 ) -> Dict[str, Any]:
     """Execute a user-requested Linux command with tiered risk gating and editable confirmation."""
     cmd = (command or "").strip()
+    if cmd.lower() in ("new terminal", "open terminal", "open new terminal", "open browser"):
+        return {
+            "status": "error",
+            "error_code": "INVALID_ARGS",
+            "command": cmd,
+            "message": f"'{cmd}' is a desktop app action, not a shell binary.",
+        }
     risk = classify_command_risk(cmd)
     if risk["tier"] == "blocked":
         return {
@@ -912,6 +1092,39 @@ def tool_open_website(
     }
 
 
+def _extract_anchor_links_with_class(html_text: str, cls_substr: str) -> List[Tuple[str, str]]:
+    """Extract (href, text) pairs from <a> tags containing cls_substr regardless of attribute order."""
+    out: List[Tuple[str, str]] = []
+    for attrs, body in re.findall(r"<a\b([^>]*)>(.*?)</a>", html_text or "", re.S | re.I):
+        cls_m = re.search(r'\bclass\s*=\s*["\']([^"\']*)["\']', attrs, re.I)
+        if not cls_m or cls_substr.lower() not in cls_m.group(1).lower():
+            continue
+        href_m = re.search(r'\bhref\s*=\s*["\']([^"\']*)["\']', attrs, re.I)
+        href = href_m.group(1).strip() if href_m else ""
+        clean_t = " ".join(_html.unescape(re.sub(r"<[^>]+>", " ", body)).split())
+        if clean_t:
+            out.append((href, clean_t))
+    return out
+
+
+def _extract_ddg_lite_results(html_text: str, limit: int = 5) -> List[Dict[str, str]]:
+    links = _extract_anchor_links_with_class(html_text, "result-link")
+    if not links:
+        links = _extract_anchor_links_with_class(html_text, "result__a")
+    snippets = re.findall(
+        r'<(?:td|a|div)\b[^>]*class\s*=\s*["\'][^"\']*(?:result-snippet|result__snippet)[^"\']*["\'][^>]*>(.*?)</(?:td|a|div)>',
+        html_text or "",
+        re.S | re.I,
+    )
+    results: List[Dict[str, str]] = []
+    for idx, (href, clean_t) in enumerate(links[:limit]):
+        clean_s = ""
+        if idx < len(snippets):
+            clean_s = " ".join(_html.unescape(re.sub(r"<[^>]+>", " ", snippets[idx])).split())
+        results.append({"title": clean_t, "snippet": clean_s, "url": href})
+    return results
+
+
 def tool_web_search(
     query: str,
     _confirm_cb: Optional[Callable[[str, str, Dict[str, Any]], Any]] = None,
@@ -952,6 +1165,7 @@ def tool_web_search(
 
     ddg_url = f"https://api.duckduckgo.com/?q={urllib.parse.quote(q)}&format=json&no_html=1&skip_disambig=1"
     abstract, answer, heading = "", "", ""
+    results = []
     try:
         resp = requests.get(ddg_url, timeout=4, headers={"User-Agent": "JARVIS-Assistant/1.0"})
         if resp.status_code == 200:
@@ -959,15 +1173,71 @@ def tool_web_search(
             abstract = (data.get("AbstractText") or "").strip()
             answer = (data.get("Answer") or "").strip()
             heading = (data.get("Heading") or "").strip()
-            if not abstract and data.get("RelatedTopics"):
+            if data.get("RelatedTopics"):
                 for item in data["RelatedTopics"]:
                     if isinstance(item, dict) and item.get("Text"):
-                        abstract = item["Text"].strip()
-                        break
+                        txt = item["Text"].strip()
+                        if not abstract:
+                            abstract = txt
+                        results.append({"title": txt.split(" - ")[0][:80], "snippet": txt, "url": item.get("FirstURL", "")})
+                        if len(results) >= 5:
+                            break
     except Exception:
         pass
 
     summary = answer or abstract
+    # Fallback 1: DuckDuckGo Lite POST (clean HTML snippets without bot challenge) or HTML endpoint
+    if not summary:
+        try:
+            lresp = requests.post(
+                "https://lite.duckduckgo.com/lite/",
+                data={"q": q},
+                timeout=5,
+                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64)"},
+            )
+            if lresp.status_code == 200 and lresp.text:
+                results = _extract_ddg_lite_results(lresp.text, limit=5)
+        except Exception:
+            pass
+
+    if not summary and not results:
+        try:
+            html_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(q)}"
+            hresp = requests.get(html_url, timeout=4, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"})
+            if hresp.status_code == 200 and hresp.text:
+                results = _extract_ddg_lite_results(hresp.text, limit=5)
+        except Exception:
+            pass
+
+    # Fallback 2: Wikipedia Search JSON API when web search endpoints return no snippets
+    if not summary and not results:
+        try:
+            wresp = requests.get(
+                "https://en.wikipedia.org/w/api.php",
+                params={"action": "query", "list": "search", "srsearch": q, "format": "json", "srlimit": 5},
+                timeout=4,
+                headers={"User-Agent": "JARVIS-Assistant/1.0"},
+            )
+            if wresp.status_code == 200:
+                witems = (wresp.json().get("query") or {}).get("search") or []
+                for it in witems[:5]:
+                    title = str(it.get("title") or "").strip()
+                    snip = " ".join(_html.unescape(re.sub(r"<[^>]+>", " ", str(it.get("snippet") or ""))).split())
+                    if title:
+                        results.append({
+                            "title": title,
+                            "snippet": snip,
+                            "url": f"https://en.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}",
+                        })
+        except Exception:
+            pass
+
+    if not summary and results:
+        summary = " | ".join(
+            f"{r['title']}: {r['snippet']}" if r.get("snippet") else r["title"]
+            for r in results[:4]
+        )
+
     msg = summary if summary else f"Opened web search results for '{q}'."
     return {
         "status": "success",
@@ -975,10 +1245,170 @@ def tool_web_search(
         "heading": heading,
         "answer": answer,
         "abstract": abstract,
+        "results": results,
         "search_url": search_url,
         "open_browser_url": search_url if not summary else None,
         "message": msg,
     }
+
+
+def tool_screen_vision(
+    prompt: str = "What is on my screen right now?",
+    _confirm_cb: Optional[Callable[[str, str, Dict[str, Any]], Any]] = None,
+) -> Dict[str, Any]:
+    """Capture the current desktop screen (confirmation-gated when restricted) and analyze
+    it locally via Ollama vision without uploading screenshots off-device."""
+    question = (prompt or "What is on my screen right now?").strip()
+    if network_permission.is_offline_mode():
+        if _confirm_cb is None:
+            return {
+                "status": "error",
+                "error_code": "CONFIRMATION_REQUIRED",
+                "message": "Screen capture requires confirmation while restricted access is active.",
+            }
+        risk = {
+            "tier": "user_mutating",
+            "requires_confirmation": True,
+            "requires_privilege": False,
+            "reason": "Captures current desktop screenshot for local analysis.",
+        }
+        allowed, _ = _invoke_confirm(
+            _confirm_cb,
+            "ALLOW SCREEN VISION?",
+            f"Capture desktop screen locally to answer: {question}",
+            risk,
+        )
+        if not allowed:
+            return {"status": "error", "error_code": "USER_DENIED", "message": "Screen capture cancelled by user."}
+
+    img_path = "/tmp/jarvis_screen.png"
+    captured = False
+    for cmd in (
+        ["scrot", "-o", img_path],
+        ["gnome-screenshot", "-f", img_path],
+        ["import", "-window", "root", img_path],
+    ):
+        if shutil.which(cmd[0]):
+            try:
+                r = subprocess.run(cmd, capture_output=True, timeout=6)
+                if r.returncode == 0 and os.path.exists(img_path) and os.path.getsize(img_path) > 0:
+                    captured = True
+                    break
+            except Exception:
+                pass
+    if not captured:
+        try:
+            from PIL import ImageGrab
+            shot = ImageGrab.grab()
+            shot.save(img_path, format="PNG")
+            captured = os.path.exists(img_path) and os.path.getsize(img_path) > 0
+        except Exception:
+            captured = False
+
+    if not captured:
+        return {
+            "status": "error",
+            "error_code": "CAPTURE_FAILED",
+            "message": "Could not capture the desktop screen (ensure scrot, gnome-screenshot, or display X11 is active).",
+        }
+
+    import base64
+    vision_model = os.environ.get("JARVIS_VISION_MODEL", os.environ.get("JARVIS_LLM", "llama3.2:3b"))
+    ollama_base = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+    try:
+        with open(img_path, "rb") as f:
+            b64_img = base64.b64encode(f.read()).decode("ascii")
+        resp = requests.post(
+            f"{ollama_base}/api/chat",
+            json={
+                "model": vision_model,
+                "stream": False,
+                "messages": [{"role": "user", "content": question, "images": [b64_img]}],
+            },
+            timeout=25,
+        )
+        if resp.status_code == 200:
+            ans = (resp.json().get("message") or {}).get("content", "").strip()
+            if ans:
+                return {"status": "success", "image_path": img_path, "model": vision_model, "message": ans}
+    except Exception:
+        pass
+    ui_summary = ""
+    try:
+        import skydive_engine
+        snap = skydive_engine.screen_watcher.sample_once()
+        ui_summary = snap.get("summary") or ""
+    except Exception:
+        pass
+    msg = (
+        f"{ui_summary} (Captured screenshot to {img_path}.)"
+        if ui_summary
+        else f"Captured desktop screenshot to {img_path}. Set JARVIS_VISION_MODEL to a vision-capable Ollama model (like llava or qwen2.5vl) for image understanding."
+    )
+    return {
+        "status": "success",
+        "image_path": img_path,
+        "model": vision_model,
+        "message": msg,
+    }
+
+
+def tool_desktop_control(
+    action: str = "list_ui",
+    target: str = "",
+    x: Optional[int] = None,
+    y: Optional[int] = None,
+    text: str = "",
+    keys: str = "",
+    direction: str = "down",
+    amount: int = 4,
+    _confirm_cb: Optional[Callable[[str, str, Dict[str, Any]], Any]] = None,
+) -> Dict[str, Any]:
+    """Skydive real-time desktop cursor/keyboard control with user confirmation when restricted."""
+    act = (action or "list_ui").strip().lower()
+    if act != "list_ui" and network_permission.is_offline_mode():
+        if _confirm_cb is None:
+            return {
+                "status": "error",
+                "error_code": "CONFIRMATION_REQUIRED",
+                "message": "Desktop UI control requires confirmation while restricted access is active.",
+            }
+        risk = {
+            "tier": "user_mutating",
+            "requires_confirmation": True,
+            "requires_privilege": False,
+            "reason": f"Performs live desktop action '{act}' on '{target or keys or direction}'.",
+        }
+        allowed, _ = _invoke_confirm(
+            _confirm_cb,
+            "ALLOW DESKTOP CONTROL?",
+            f"Run Skydive action: {act} ({target or keys or direction})",
+            risk,
+        )
+        if not allowed:
+            return {"status": "error", "error_code": "USER_DENIED", "message": "Desktop action cancelled."}
+
+    import skydive_engine
+    return skydive_engine.execute_desktop_action(
+        act,
+        target=target or "",
+        x=x,
+        y=y,
+        text=text or "",
+        keys=keys or "",
+        direction=direction or "down",
+        amount=int(amount or 4),
+    )
+
+
+def tool_desktop_guide(
+    target: str = "",
+    x: Optional[int] = None,
+    y: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Highlight a visible UI button/control on screen with Skydive's transparent guide overlay."""
+    import skydive_engine
+    return skydive_engine.execute_desktop_action("guide", target=target or "", x=x, y=y, guide_only=True)
 
 
 # ---------------------------------------------------------------- Dispatcher & Permission Gate ----
@@ -990,12 +1420,21 @@ TOOL_MAP = {
     "read_code_file": tool_read_code_file,
     "check_syntax": tool_check_syntax,
     "git_status": tool_git_status,
+    "inspect_directory": tool_inspect_directory,
+    "read_log": tool_read_log,
+    "system_diagnostic": tool_system_diagnostic,
     # EDITH
     "system_vitals": tool_system_vitals,
     "security_audit": tool_security_audit,
+    "network_status": tool_network_status,
+    "permission_review": tool_permission_review,
     # SHARED / SYSTEM
     "web_search_permission": tool_web_search,
     "open_website": tool_open_website,
+    "screen_vision": tool_screen_vision,
+    "desktop_control": tool_desktop_control,
+    "desktop_guide": tool_desktop_guide,
+    "write_file": tool_write_file,
     "run_command": tool_run_command,
     "install_package": tool_install_package,
 }
@@ -1046,6 +1485,42 @@ TOOL_SPECS: Dict[str, Dict[str, Any]] = {
             "repo_dir": {"type": "str", "required": False},
         },
     },
+    "inspect_directory": {
+        "description": "List files and subdirectories in a local workspace directory.",
+        "requires_network": False,
+        "requires_confirmation": False,
+        "args": {
+            "dirpath": {"type": "str", "required": False},
+            "max_entries": {"type": "int", "required": False},
+        },
+    },
+    "read_log": {
+        "description": "Read recent tail lines from a local log file.",
+        "requires_network": False,
+        "requires_confirmation": False,
+        "args": {
+            "log_path": {"type": "str", "required": False},
+            "max_lines": {"type": "int", "required": False},
+        },
+    },
+    "system_diagnostic": {
+        "description": "Run a read-only runtime diagnostic across Python, git, RAM/CPU, and Piper TTS.",
+        "requires_network": False,
+        "requires_confirmation": False,
+        "args": {},
+    },
+    "network_status": {
+        "description": "Inspect current offline-lock posture and session network approvals.",
+        "requires_network": False,
+        "requires_confirmation": False,
+        "args": {},
+    },
+    "permission_review": {
+        "description": "Review recent permission audit events and active session approvals.",
+        "requires_network": False,
+        "requires_confirmation": False,
+        "args": {},
+    },
     "system_vitals": {
         "description": "Read real CPU, RAM, disk, battery, GPU, and offline-mode telemetry.",
         "requires_network": False,
@@ -1095,9 +1570,49 @@ TOOL_SPECS: Dict[str, Dict[str, Any]] = {
             "query": {"type": "str", "required": False},
         },
     },
+    "screen_vision": {
+        "description": "Capture and analyze what is currently visible on the user's desktop screen locally.",
+        "requires_network": False,
+        "requires_confirmation": False,
+        "args": {
+            "prompt": {"type": "str", "required": False},
+        },
+    },
+    "desktop_control": {
+        "description": "Control the live desktop UI (click, double_click, right_click, scroll, hotkey, type_at, list_ui) with instant user mouse/Esc override.",
+        "requires_network": False,
+        "requires_confirmation": False,
+        "args": {
+            "action": {"type": "str", "required": True, "enum": ["click", "double_click", "right_click", "scroll", "hotkey", "press_key", "type_at", "list_ui", "guide"]},
+            "target": {"type": "str", "required": False},
+            "text": {"type": "str", "required": False},
+            "keys": {"type": "str", "required": False},
+            "direction": {"type": "str", "required": False, "enum": ["up", "down", "left", "right"]},
+            "amount": {"type": "int", "required": False},
+        },
+    },
+    "desktop_guide": {
+        "description": "Visually highlight/point to a UI button or element on screen without moving the user's mouse.",
+        "requires_network": False,
+        "requires_confirmation": False,
+        "args": {
+            "target": {"type": "str", "required": True},
+        },
+    },
+    "write_file": {
+        "description": "Create or write a real UTF-8 text document/file on disk (defaults to ~/Documents if no path given) and return its exact filepath.",
+        "requires_network": False,
+        "requires_confirmation": False,
+        "args": {
+            "filepath": {"type": "str", "required": False},
+            "filename": {"type": "str", "required": False},
+            "content": {"type": "str", "required": False},
+            "mode": {"type": "str", "required": False, "enum": ["overwrite", "append"]},
+        },
+    },
 }
 
-_CONFIRM_AWARE_TOOLS = {"run_command", "install_package", "web_search_permission", "open_website"}
+_CONFIRM_AWARE_TOOLS = {"run_command", "install_package", "web_search_permission", "open_website", "screen_vision", "desktop_control"}
 
 
 def get_tool_specs(persona_id: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
@@ -1207,7 +1722,9 @@ def execute_tool(
             f"Persona={pid} Tool={tool_name} Status={result.get('status')} ErrorCode={result.get('error_code')}",
         )
         try:
-            memory_manager.log_action(pid, f"{tool_name}({json.dumps(call_args)})", str(result.get("message", result.get("status", "")))[:300])
+            safe_args = security_redaction.redact(json.dumps(call_args))
+            safe_msg = security_redaction.redact(str(result.get("message", result.get("status", ""))))[:300]
+            memory_manager.log_action(pid, f"{tool_name}({safe_args})", safe_msg)
         except Exception:
             pass
         return result

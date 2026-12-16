@@ -351,6 +351,86 @@ class TestOllamaStructuredDecisions(unittest.TestCase):
         self.assertIn(f"current year {curr_year}", dec_sys.lower())
         self.assertIn("ippo enna padam release aayirukku", dec_sys.lower())
 
+    def test_karen_and_edith_newly_wired_diagnostic_tools(self):
+        diag = tool_registry.execute_tool("karen", "system_diagnostic", {})
+        self.assertEqual(diag.get("status"), "success")
+        self.assertIn("Diagnostics OK:", diag.get("message", ""))
+
+        ls_res = tool_registry.execute_tool("karen", "inspect_directory", {"dirpath": "/home/sabhari/JARVIS", "max_entries": 10})
+        self.assertEqual(ls_res.get("status"), "success")
+        self.assertGreaterEqual(ls_res.get("count", 0), 1)
+
+        net_res = tool_registry.execute_tool("edith", "network_status", {})
+        self.assertEqual(net_res.get("status"), "success")
+        self.assertIn("offline_lock", net_res)
+
+        perm_res = tool_registry.execute_tool("edith", "permission_review", {})
+        self.assertEqual(perm_res.get("status"), "success")
+        self.assertIn("recent_events", perm_res)
+
+        bad_app_cmd = tool_registry.execute_tool("jarvis", "run_command", {"command": "new terminal"})
+        self.assertEqual(bad_app_cmd.get("error_code"), "INVALID_ARGS")
+
+    def test_web_search_html_fallback_extracts_list_results(self):
+        from unittest.mock import MagicMock, patch
+
+        empty_ia = MagicMock(status_code=200)
+        empty_ia.json.return_value = {"AbstractText": "", "RelatedTopics": []}
+
+        html_page = (
+            '<html><body>'
+            '<a class="result__a" href="https://example.com/aot">Attack on Titan</a>'
+            '<a class="result__snippet">Dark fantasy action anime series.</a>'
+            '<a class="result__a" href="https://example.com/op">One Piece</a>'
+            '<a class="result__snippet">Long-running pirate adventure anime.</a>'
+            '</body></html>'
+        )
+        html_resp = MagicMock(status_code=200, text=html_page)
+
+        with patch("tool_registry.network_permission.is_offline_mode", return_value=False), \
+             patch("tool_registry.requests.get", return_value=empty_ia), \
+             patch("tool_registry.requests.post", return_value=MagicMock(status_code=200, text=(
+                 "<a rel='nofollow' href='https://myanimelist.net/topanime.php' class='result-link'>Attack on Titan</a>"
+                 "<td class='result-snippet'>Dark fantasy action anime series.</td>"
+             ))):
+            res = tool_registry.tool_web_search("popular anime")
+
+        self.assertEqual(res.get("status"), "success")
+        results = res.get("results") or []
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["title"], "Attack on Titan")
+        self.assertIn("Dark fantasy", results[0]["snippet"])
+        self.assertIn("Attack on Titan", res.get("message", ""))
+        self.assertIsNone(res.get("open_browser_url"))
+
+    def test_jarvis_write_file_tool_creates_real_file_and_blocks_sensitive_paths(self):
+        import shutil
+        import tempfile
+
+        p = persona_manager.get_persona("jarvis")
+        self.assertIn("write_file", p.permitted_tools)
+
+        tmp_sub = tempfile.mkdtemp(dir=tool_registry.REPO_DIR)
+        try:
+            target = os.path.join(tmp_sub, "doc.txt")
+            res = tool_registry.execute_tool("jarvis", "write_file", {"filepath": target, "content": "hello from jarvis"})
+            self.assertEqual(res.get("status"), "success")
+            self.assertTrue(os.path.exists(target))
+            with open(target, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "hello from jarvis")
+
+            app_res = tool_registry.execute_tool("jarvis", "write_file", {"filepath": target, "content": "second line", "mode": "append"})
+            self.assertEqual(app_res.get("status"), "success")
+            with open(target, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "hello from jarvis\nsecond line")
+        finally:
+            shutil.rmtree(tmp_sub, ignore_errors=True)
+
+        for bad in ("~/.ssh/authorized_keys", "/etc/passwd"):
+            blocked = tool_registry.execute_tool("jarvis", "write_file", {"filepath": bad, "content": "nope"})
+            self.assertEqual(blocked.get("status"), "error")
+            self.assertEqual(blocked.get("error_code"), "PROTECTED_PATH")
+
 
 if __name__ == "__main__":
     unittest.main()
