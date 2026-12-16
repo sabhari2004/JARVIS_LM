@@ -15,6 +15,7 @@ import threading
 from typing import Dict, Optional, Tuple, Any, List
 
 import persona_manager
+import network_permission
 
 VOICE_SEARCH_DIRS = [
     os.path.expanduser("~/.jarvis/voices"),
@@ -61,6 +62,50 @@ DEFAULT_SENTENCE_SILENCE = float(os.environ.get("JARVIS_TTS_SENTENCE_SILENCE", "
 DEFAULT_NOISE_SCALE = float(os.environ.get("JARVIS_TTS_NOISE_SCALE", "0.667"))
 DEFAULT_NOISE_W = float(os.environ.get("JARVIS_TTS_NOISE_W", "0.8"))
 DEFAULT_LENGTH_SCALE = float(os.environ.get("JARVIS_TTS_LENGTH_SCALE", "1.0"))
+
+_LANGUAGE_NAMES = {
+    "en": "English",
+    "ta": "Tamil",
+    "hi": "Hindi",
+    "ml": "Malayalam",
+    "te": "Telugu",
+    "kn": "Kannada",
+    "bn": "Bengali",
+    "gu": "Gujarati",
+    "mr": "Marathi",
+    "pa": "Punjabi",
+    "ar": "Arabic",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "zh": "Chinese",
+    "ru": "Russian",
+    "es": "Spanish",
+    "fr": "French",
+    "de": "German",
+    "pt": "Portuguese",
+    "it": "Italian",
+}
+
+_LATIN_LANG_HINTS = {
+    "es": {"hola", "gracias", "buenos", "buenas", "como", "estas", "que", "por", "favor", "donde", "esta", "necesito", "puedes", "espanol"},
+    "fr": {"bonjour", "bonsoir", "merci", "comment", "allez", "vous", "avec", "pour", "etre", "pouvez", "francais", "salut"},
+    "de": {"hallo", "guten", "morgen", "danke", "bitte", "wie", "geht", "kannst", "ich", "nicht", "deutsch", "warum"},
+    "pt": {"ola", "obrigado", "obrigada", "bom", "dia", "como", "voce", "esta", "por", "favor", "portugues"},
+    "it": {"ciao", "grazie", "buongiorno", "come", "stai", "per", "favore", "dove", "posso", "italiano"},
+}
+
+_active_tts_lang = {"lang": None}
+
+
+def set_active_tts_language(lang_code: Optional[str]) -> Optional[str]:
+    """Set the active preferred TTS language (e.g. 'ta', 'hi', 'es', 'en', or None)."""
+    code = (lang_code or "").strip().lower()[:2] or None
+    _active_tts_lang["lang"] = code
+    return code
+
+
+def get_active_tts_language() -> Optional[str]:
+    return _active_tts_lang.get("lang")
 
 
 def is_tamil_speech_enabled() -> bool:
@@ -306,7 +351,7 @@ def transliterate_devanagari_to_hinglish(text: str) -> str:
 
 
 def detect_script_language(text: str) -> Optional[str]:
-    """Detect non-English script code ('ta', 'hi', 'ml', 'te', 'kn', 'ar') when present."""
+    """Detect non-English Unicode script code (ta, hi, ml, te, kn, bn, gu, pa, ar, ja, ko, zh, ru) when present."""
     for ch in (text or ""):
         if "\u0B80" <= ch <= "\u0BFF":
             return "ta"
@@ -318,8 +363,43 @@ def detect_script_language(text: str) -> Optional[str]:
             return "te"
         if "\u0C80" <= ch <= "\u0CFF":
             return "kn"
+        if "\u0980" <= ch <= "\u09FF":
+            return "bn"
+        if "\u0A80" <= ch <= "\u0AFF":
+            return "gu"
+        if "\u0A00" <= ch <= "\u0A7F":
+            return "pa"
         if "\u0600" <= ch <= "\u06FF":
             return "ar"
+        if ("\u3040" <= ch <= "\u30FF"):
+            return "ja"
+        if "\uAC00" <= ch <= "\uD7AF":
+            return "ko"
+        if "\u4E00" <= ch <= "\u9FFF":
+            return "zh"
+        if "\u0400" <= ch <= "\u04FF":
+            return "ru"
+    return None
+
+
+def detect_spoken_language(text: str, hint_lang: Optional[str] = None) -> Optional[str]:
+    """Detect output speech language code from script first, then hint_lang, then Latin-script language cues."""
+    script = detect_script_language(text)
+    if script:
+        return script
+    h = (hint_lang or "").strip().lower()[:2]
+    if h and h != "en" and h in _LANGUAGE_NAMES:
+        return h
+    low_words = set(re.findall(r"[a-zA-ZÀ-ÿ]+", (text or "").lower()))
+    if low_words:
+        # Check strong accented Latin cues or multi-word European stopwords
+        best_lang, best_hits = None, 0
+        for code, vocab in _LATIN_LANG_HINTS.items():
+            hits = len(low_words & vocab)
+            if hits > best_hits:
+                best_lang, best_hits = code, hits
+        if best_hits >= 2 or (best_hits == 1 and any(ord(c) > 127 for c in (text or ""))):
+            return best_lang
     return None
 
 
@@ -416,6 +496,148 @@ def stop_speech() -> None:
     _terminate_proc(play_proc)
 
 
+def _split_tts_chunks(text: str, max_chars: int = 175) -> List[str]:
+    """Split text on sentence/clause boundaries into chunks <= max_chars for online TTS."""
+    words = (text or "").split()
+    chunks: List[str] = []
+    cur = ""
+    for w in words:
+        cand = f"{cur} {w}".strip() if cur else w
+        if len(cand) <= max_chars:
+            cur = cand
+        else:
+            if cur:
+                chunks.append(cur)
+            cur = w[:max_chars]
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _synthesize_online_multilingual_tts(
+    text: str,
+    lang_code: str,
+    *,
+    active_gen: int,
+    blocking: bool = True,
+) -> Optional[bool]:
+    """Synthesize native-pronunciation speech in 20+ languages via Google Translate TTS
+    played with mpv (or ffplay), strictly respecting network_permission.is_offline_mode()."""
+    global _current_play_proc
+    if network_permission.is_offline_mode():
+        return None
+    if os.environ.get("JARVIS_ONLINE_MULTILINGUAL_TTS", "1").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    player_bin = shutil.which("mpv")
+    if not player_bin:
+        return None
+    try:
+        import urllib.parse
+        import requests
+    except Exception:
+        return None
+
+    chunks = _split_tts_chunks(text, max_chars=175)
+    if not chunks:
+        return True
+
+    mp3_path = f"/tmp/jarvis_tts_{os.getpid()}.mp3"
+    any_played = False
+    for idx, part in enumerate(chunks):
+        with _speech_lock:
+            if active_gen != _speech_gen:
+                return False
+        try:
+            url = (
+                "https://translate.google.com/translate_tts?"
+                f"ie=UTF-8&client=tw-ob&tl={urllib.parse.quote(lang_code)}&q={urllib.parse.quote(part)}"
+            )
+            resp = requests.get(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"},
+                timeout=8,
+            )
+            if resp.status_code != 200 or len(resp.content or b"") < 256:
+                return False if not any_played else True
+            with open(mp3_path, "wb") as mf:
+                mf.write(resp.content)
+        except Exception:
+            return None if not any_played else True
+
+        play_cmd = [player_bin, "--no-video", "--really-quiet", "--no-terminal", mp3_path]
+        with _speech_lock:
+            if active_gen != _speech_gen:
+                return False
+            _current_play_proc = subprocess.Popen(
+                play_cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            play_proc = _current_play_proc
+        any_played = True
+        if blocking or idx < len(chunks) - 1:
+            play_proc.wait()
+            with _speech_lock:
+                if _current_play_proc is play_proc:
+                    _current_play_proc = None
+            if active_gen != _speech_gen:
+                return False
+    return True if any_played else None
+
+
+def _play_wav_with_fallback(
+    wav_path: str,
+    *,
+    active_gen: int,
+    blocking: bool = True,
+) -> bool:
+    """Play WAV via aplay first, falling back to paplay/pw-play if aplay returns non-zero."""
+    global _current_play_proc
+    with _speech_lock:
+        if active_gen != _speech_gen:
+            return False
+        _current_play_proc = subprocess.Popen(
+            ["aplay", "-q", wav_path],
+            stderr=subprocess.DEVNULL,
+        )
+        play_proc = _current_play_proc
+    if blocking:
+        rc = play_proc.wait()
+        with _speech_lock:
+            if _current_play_proc is play_proc:
+                _current_play_proc = None
+        if active_gen != _speech_gen:
+            return False
+        eff_rc = rc if isinstance(rc, int) else (
+            play_proc.returncode if isinstance(getattr(play_proc, "returncode", 0), int) else 0
+        )
+        if eff_rc != 0:
+            for alt_cmd in (["paplay", wav_path], ["pw-play", wav_path]):
+                if shutil.which(alt_cmd[0]):
+                    with _speech_lock:
+                        if active_gen != _speech_gen:
+                            return False
+                        _current_play_proc = subprocess.Popen(
+                            alt_cmd,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        alt_proc = _current_play_proc
+                    alt_rc = alt_proc.wait()
+                    with _speech_lock:
+                        if _current_play_proc is alt_proc:
+                            _current_play_proc = None
+                    if active_gen != _speech_gen:
+                        return False
+                    eff_alt = alt_rc if isinstance(alt_rc, int) else (
+                        alt_proc.returncode if isinstance(getattr(alt_proc, "returncode", 0), int) else 0
+                    )
+                    if eff_alt == 0:
+                        return True
+            return False
+    return True
+
+
 def synthesize_and_play(
     text: str,
     persona_id: str = "jarvis",
@@ -428,22 +650,35 @@ def synthesize_and_play(
     length_scale: Optional[float] = None,
     noise_scale: Optional[float] = None,
     sentence_silence: Optional[float] = None,
+    lang_code: Optional[str] = None,
 ) -> bool:
     """
     Synthesize text using the persona's configured (or overridden) voice profile
-    and play it via aplay. For Tamil script, checks for a configured Tamil Piper/neural
-    voice model first before falling back to espeak-ng, gated by JARVIS_TAMIL_SPEECH.
+    and play it. Supports multilingual speech via:
+      1) Local Piper neural ONNX voice for the target language
+      2) Native online neural TTS when outbound network is allowed (non-English)
+      3) Local espeak-ng / espeak fallback
+      4) Offline phonetic transliteration onto local Piper as last resort.
     """
     global _current_play_proc, _current_synth_proc
     raw_clean = sanitize_spoken_text(text)
     if not raw_clean:
         return True
 
+    hint_lang = lang_code or get_active_tts_language()
     script_lang = detect_script_language(raw_clean)
+    detected_lang = detect_spoken_language(raw_clean, hint_lang=hint_lang)
     tamil_mode = (script_lang == "ta") or has_tamil_script(raw_clean)
     if tamil_mode and not is_tamil_speech_enabled():
         print("[VoiceManager] Tamil speech output disabled (JARVIS_TAMIL_SPEECH=0)")
         return True
+
+    if interrupt_existing:
+        stop_speech()
+    with _speech_lock:
+        active_gen = _speech_gen if gen_token is None else gen_token
+        if active_gen != _speech_gen:
+            return False
 
     p = persona_manager.get_persona(persona_id)
     resolved_voice = (voice_id or (p.voice_id if p else "libritts")).lower()
@@ -460,10 +695,26 @@ def synthesize_and_play(
     clean_text = raw_clean
     espeak = shutil.which("espeak-ng") or shutil.which("espeak")
 
-    if script_lang:
-        onnx, cfg = resolve_multilingual_voice_paths(script_lang)
+    non_en_lang = detected_lang if (detected_lang and detected_lang != "en") else script_lang
+    if non_en_lang:
+        onnx, cfg = resolve_multilingual_voice_paths(non_en_lang)
+        if not onnx:
+            # Prefer real native online neural speech over robotic espeak/phonetic English-Piper when online
+            online_res = _synthesize_online_multilingual_tts(
+                raw_clean,
+                non_en_lang,
+                active_gen=active_gen,
+                blocking=blocking,
+            )
+            if online_res is not None:
+                return online_res
         if not onnx and not espeak and script_lang in ("ta", "hi"):
-            # Neither native Piper model nor espeak-ng exists: speak via transliterated phonetic Piper fallback
+            # Offline fallback when neither native ONNX nor espeak-ng exists: transliterate for Piper
+            clean_text = prepare_tts_text(raw_clean)
+            if clean_text:
+                onnx, cfg = resolve_voice_paths(resolved_voice)
+        elif not onnx and not espeak and not script_lang:
+            # Latin-script language (es/fr/de/etc.) offline: let local Piper read the cleaned text
             clean_text = prepare_tts_text(raw_clean)
             if clean_text:
                 onnx, cfg = resolve_voice_paths(resolved_voice)
@@ -473,14 +724,7 @@ def synthesize_and_play(
             return True
         onnx, cfg = resolve_voice_paths(resolved_voice)
 
-    if interrupt_existing:
-        stop_speech()
-    with _speech_lock:
-        active_gen = _speech_gen if gen_token is None else gen_token
-        if active_gen != _speech_gen:
-            return False
-
-    # Piper path (runs Tamil neural model first when tamil_mode=True and model exists)
+    # Piper path (runs native neural model first when available)
     if piper and onnx:
         cmd = [piper, "--model", onnx, "--output_file", wav_path]
         if cfg:
@@ -514,22 +758,7 @@ def synthesize_and_play(
                     return False
 
             if synth_proc.returncode == 0 and os.path.exists(wav_path) and os.path.getsize(wav_path) > 44:
-                with _speech_lock:
-                    if active_gen != _speech_gen:
-                        return False
-                    _current_play_proc = subprocess.Popen(
-                        ["aplay", "-q", wav_path],
-                        stderr=subprocess.DEVNULL,
-                    )
-                    play_proc = _current_play_proc
-                if blocking:
-                    play_proc.wait()
-                    with _speech_lock:
-                        if _current_play_proc is play_proc:
-                            _current_play_proc = None
-                    if active_gen != _speech_gen:
-                        return False
-                return True
+                return _play_wav_with_fallback(wav_path, active_gen=active_gen, blocking=blocking)
             print(f"[VoiceManager] Piper synthesis returned code {synth_proc.returncode}; skipping espeak-ng")
             return False
         except Exception as e:
@@ -543,8 +772,8 @@ def synthesize_and_play(
     # Fallback to espeak-ng only when Piper isn't available or a voice model isn't found
     if espeak:
         try:
-            if script_lang:
-                espeak_voice = script_lang
+            if non_en_lang:
+                espeak_voice = non_en_lang
                 espeak_text = raw_clean
             else:
                 espeak_voice = "en-us+f3" if resolved_voice in ("libritts", "lessac") else "en-us+m3"
@@ -587,6 +816,7 @@ class SpeechStreamer:
         length_scale: Optional[float] = None,
         noise_scale: Optional[float] = None,
         sentence_silence: Optional[float] = None,
+        lang_code: Optional[str] = None,
     ):
         global _active_streamer
         stop_speech()
@@ -600,6 +830,7 @@ class SpeechStreamer:
         self.length_scale = length_scale
         self.noise_scale = noise_scale
         self.sentence_silence = sentence_silence
+        self.lang_code = lang_code
         self._buf = ""
         self._q: "queue.Queue[Optional[str]]" = queue.Queue()
         self._stopped = threading.Event()
@@ -646,6 +877,7 @@ class SpeechStreamer:
                     length_scale=self.length_scale,
                     noise_scale=self.noise_scale,
                     sentence_silence=self.sentence_silence,
+                    lang_code=self.lang_code,
                 )
                 if not ok and was_interrupted(self._gen):
                     self.interrupted = True
