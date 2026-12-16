@@ -111,6 +111,69 @@ def preload_cuda_libs() -> bool:
     return loaded_any
 
 
+def _highpass_and_normalize_stt_audio(audio_input: Any) -> Any:
+    """Decode path if needed, strip DMIC DC offset / sub-85 Hz drift, and normalize
+    quiet speech using the 99.5th percentile so initial switch-clicks don't suppress gain."""
+    if audio_input is None:
+        return None
+    if isinstance(audio_input, (str, os.PathLike)):
+        path_str = os.fspath(audio_input)
+        try:
+            from faster_whisper.audio import decode_audio  # type: ignore
+            arr = np.asarray(decode_audio(path_str, sampling_rate=16000), dtype=np.float32).ravel()
+        except Exception:
+            return path_str
+    elif isinstance(audio_input, (bytes, bytearray)):
+        return audio_input
+    else:
+        arr = np.asarray(audio_input, dtype=np.float32).ravel()
+
+    if arr.size == 0:
+        return arr
+
+    raw_mean = float(np.mean(arr))
+    sub_drift = (
+        float(np.std([np.mean(c) for c in np.array_split(arr, max(1, min(8, arr.size // 400)))]))
+        if arr.size >= 800
+        else 0.0
+    )
+    if abs(raw_mean) > 0.05 or sub_drift > 0.012:
+        try:
+            from scipy.signal import lfilter  # type: ignore
+            arr = lfilter([0.967, -0.967], [1.0, -0.967], arr).astype(np.float32)
+        except Exception:
+            y = np.empty_like(arr)
+            px = float(arr[0])
+            py = 0.0
+            for i in range(arr.size):
+                x = float(arr[i])
+                py = 0.967 * (py + x - px)
+                px = x
+                y[i] = py
+            arr = y
+
+    arr = arr - float(np.mean(arr))
+    rms = float(np.sqrt(np.mean(arr ** 2)))
+    p995 = float(np.percentile(np.abs(arr), 99.5)) if arr.size >= 200 else float(np.max(np.abs(arr)))
+    if rms > 0.006 and 0.015 < p995 < 0.50:
+        gain = min(10.0, 0.50 / p995)
+        arr = np.clip(arr * gain, -1.0, 1.0).astype(np.float32)
+    return arr
+
+
+def _filter_whisper_segments(segments: Any) -> list[Any]:
+    """Drop low-confidence / high-no-speech Whisper segments that cause phantom appended words."""
+    kept: list[Any] = []
+    for seg in segments:
+        no_sp = getattr(seg, "no_speech_prob", 0.0)
+        avg_lp = getattr(seg, "avg_logprob", 0.0)
+        if isinstance(no_sp, (int, float)) and isinstance(avg_lp, (int, float)):
+            if no_sp > 0.65 or avg_lp < -0.95 or (no_sp >= 0.45 and avg_lp < -0.80):
+                continue
+        kept.append(seg)
+    return kept
+
+
 class FasterWhisperBackend:
     """CTranslate2 / faster-whisper backend modeled after OpenJarvis's FasterWhisperBackend."""
 
@@ -131,6 +194,8 @@ class FasterWhisperBackend:
         self._model: Optional[Any] = None
         self._lock = threading.RLock()
         self._last_error: Optional[str] = None
+        self.last_language: Optional[str] = None
+        self.last_language_probability: float = 0.0
 
     def _resolve_compute_type(self) -> str:
         """Pick a CTranslate2 compute type supported by the configured device."""
@@ -199,7 +264,7 @@ class FasterWhisperBackend:
         vad_parameters: Optional[dict[str, Any]] = None,
         no_speech_threshold: float = 0.6,
         log_prob_threshold: float = -1.0,
-        compression_ratio_threshold: float = 2.4,
+        compression_ratio_threshold: float = 2.0,
     ) -> list[Any]:
         """Transcribe waveform or audio bytes/path cleanly, pairing hotwords with vad_filter."""
         model = self.ensure_model()
@@ -209,39 +274,74 @@ class FasterWhisperBackend:
             "beam_size": max(1, int(beam_size)),
             "best_of": 1,
             "vad_filter": True,
-            "vad_parameters": vad_parameters or {"threshold": 0.4, "min_silence_duration_ms": 420, "speech_pad_ms": 160},
+            "vad_parameters": vad_parameters or {"threshold": 0.45, "min_silence_duration_ms": 420, "speech_pad_ms": 160},
             "condition_on_previous_text": False,
             "no_speech_threshold": no_speech_threshold,
             "log_prob_threshold": log_prob_threshold,
             "compression_ratio_threshold": compression_ratio_threshold,
+            "repetition_penalty": 1.15,
         }
+        try:
+            params = signature(model.transcribe).parameters
+        except Exception:
+            params = {}
         if initial_prompt:
             kwargs["initial_prompt"] = initial_prompt
-        if hotwords and "hotwords" in signature(model.transcribe).parameters:
+        if hotwords and ("hotwords" in params or not params):
             kwargs["hotwords"] = hotwords
+
+        def _invoke(target_input: Any, call_kwargs: dict[str, Any]) -> tuple[list[Any], Any]:
+            local_kw = dict(call_kwargs)
+            for _ in range(2):
+                try:
+                    segs_iter, info_obj = model.transcribe(target_input, **local_kw)
+                    return list(segs_iter), info_obj
+                except TypeError as exc:
+                    msg = str(exc)
+                    if "hotwords" in msg and "hotwords" in local_kw:
+                        local_kw.pop("hotwords", None)
+                    elif "repetition_penalty" in msg and "repetition_penalty" in local_kw:
+                        local_kw.pop("repetition_penalty", None)
+                    else:
+                        raise
+            segs_iter, info_obj = model.transcribe(target_input, **local_kw)
+            return list(segs_iter), info_obj
 
         if isinstance(audio_input, (bytes, bytearray)):
             tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
             try:
                 with tmp:
                     tmp.write(audio_input)
-                segments_iter, _ = model.transcribe(tmp.name, **kwargs)
-                return list(segments_iter)
+                prepared = _highpass_and_normalize_stt_audio(tmp.name)
+                raw_segs, info = _invoke(prepared, kwargs)
             finally:
                 try:
                     os.unlink(tmp.name)
                 except OSError:
                     pass
+        else:
+            prepared = _highpass_and_normalize_stt_audio(audio_input)
+            raw_segs, info = _invoke(prepared, kwargs)
 
-        try:
-            segments_iter, _ = model.transcribe(audio_input, **kwargs)
-            return list(segments_iter)
-        except TypeError as exc:
-            if "hotwords" in str(exc):
-                kwargs.pop("hotwords", None)
-                segments_iter, _ = model.transcribe(audio_input, **kwargs)
-                return list(segments_iter)
-            raise
+        det_lang = getattr(info, "language", None)
+        raw_prob = getattr(info, "language_probability", 0.0)
+        det_prob = float(raw_prob) if isinstance(raw_prob, (int, float)) else 0.0
+
+        # Guard against low-confidence non-English auto-detection drifting English/Tanglish
+        # speech into hallucinated foreign-script appended text (e.g. ta@0.32 or ml@0.48).
+        if language is None and det_lang and det_lang != "en" and 0.0 < det_prob < 0.65:
+            en_kwargs = dict(kwargs, language="en")
+            en_segs, en_info = _invoke(prepared, en_kwargs)
+            en_kept = _filter_whisper_segments(en_segs)
+            if en_kept:
+                self.last_language = getattr(en_info, "language", "en") or "en"
+                en_prob = getattr(en_info, "language_probability", 1.0)
+                self.last_language_probability = float(en_prob) if isinstance(en_prob, (int, float)) else 1.0
+                return en_kept
+
+        self.last_language = det_lang
+        self.last_language_probability = det_prob
+        return _filter_whisper_segments(raw_segs)
 
 
 class VoiceSession:

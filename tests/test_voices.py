@@ -224,6 +224,28 @@ class TestVoiceManager(unittest.TestCase):
         self.assertTrue(ok_fb)
         self.assertEqual(espeak_fb.call_args[0][0][0], "/usr/bin/espeak-ng")
 
+    def test_synthesize_to_wav_aliases_and_player_fallback(self):
+        """Verify synthesize_to_wav() works for startup warmup, aliases resolve, and player falls back when aplay is absent."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            warm_wav = os.path.join(tmpdir, "warmup.wav")
+            ok = voice_manager.synthesize_to_wav("Ok.", persona_id="jarvis", wav_path=warm_wav)
+            self.assertTrue(ok)
+            self.assertTrue(os.path.isfile(warm_wav))
+            self.assertGreater(os.path.getsize(warm_wav), 44)
+
+        onnx_r, _ = voice_manager.resolve_voice_paths("libritts_r")
+        onnx_def, _ = voice_manager.resolve_voice_paths("default")
+        onnx_lib, _ = voice_manager.resolve_voice_paths("libritts")
+        self.assertEqual(onnx_r, onnx_lib)
+        self.assertEqual(onnx_def, onnx_lib)
+
+        with patch("voice_manager.shutil.which", side_effect=lambda name: "/usr/bin/paplay" if name == "paplay" else None), \
+             patch("voice_manager.subprocess.Popen", return_value=MagicMock(returncode=0)) as popen_mock:
+            gen = voice_manager.current_speech_generation()
+            self.assertTrue(voice_manager._play_wav_with_fallback("/tmp/dummy.wav", active_gen=gen, blocking=True))
+        self.assertEqual(popen_mock.call_args[0][0], ["paplay", "/tmp/dummy.wav"])
+
 
 class TestAudioCaptureAndWhisperConfig(unittest.TestCase):
     def test_record_audio_keeps_preroll_ring_buffer_and_trims_old_silence(self):
@@ -1292,6 +1314,62 @@ class TestAudioCaptureAndWhisperConfig(unittest.TestCase):
         )
         self.assertIsNotNone(arr)
         self.assertGreaterEqual(len(arr), 4 * jarvis.CHUNK)
+
+    def test_whisper_backend_dc_click_guard_and_hallucination_filtering(self):
+        """Verify FasterWhisperBackend removes DMIC DC offset/clicks, drops hallucinated segments,
+        and falls back to English when auto-detect drifts into low-confidence non-English."""
+        import numpy as np
+        import voice_session
+        from types import SimpleNamespace
+
+        # 1) DC offset (+0.30) + initial switch-click spike (1.45) + quiet 440Hz speech (0.04)
+        t = np.arange(16000, dtype=np.float32) / 16000.0
+        sig = 0.30 + 0.04 * np.sin(2.0 * np.pi * 440.0 * t)
+        sig[:12] = 1.45
+        norm = voice_session._highpass_and_normalize_stt_audio(sig.astype(np.float32))
+        self.assertLess(abs(float(np.mean(norm))), 0.02)
+        self.assertGreater(float(np.sqrt(np.mean(norm[1600:] ** 2))), 0.15)
+
+        # 2) Low-confidence auto-detected non-English retries in English & filters hallucinations
+        calls = []
+
+        class _FakeModel:
+            def transcribe(self, audio, **kwargs):
+                calls.append(kwargs.get("language"))
+                if kwargs.get("language") is None:
+                    segs = [
+                        SimpleNamespace(text=" My testing", no_speech_prob=0.1, avg_logprob=-0.4),
+                        SimpleNamespace(text=" phantom tamil", no_speech_prob=0.72, avg_logprob=-0.5),
+                    ]
+                    return segs, SimpleNamespace(language="ta", language_probability=0.35)
+                segs = [
+                    SimpleNamespace(text=" My testing 1 2 3", no_speech_prob=0.08, avg_logprob=-0.45),
+                    SimpleNamespace(text=" hallucinated tail", no_speech_prob=0.20, avg_logprob=-1.05),
+                ]
+                return segs, SimpleNamespace(language="en", language_probability=0.98)
+
+        backend = voice_session.FasterWhisperBackend(model_size="small", device="cpu", compute_type="int8")
+        backend._model = _FakeModel()
+        out = backend.transcribe(np.zeros(8000, dtype=np.float32), beam_size=2)
+        self.assertEqual(calls, [None, "en"])
+        self.assertEqual(backend.last_language, "en")
+        self.assertEqual([s.text for s in out], [" My testing 1 2 3"])
+
+        # 3) High-confidence genuine Tamil (prob=0.93) stays Tamil without English retry
+        calls.clear()
+
+        class _FakeTamilModel:
+            def transcribe(self, audio, **kwargs):
+                calls.append(kwargs.get("language"))
+                return [SimpleNamespace(text=" வணக்கம்", no_speech_prob=0.05, avg_logprob=-0.30)], SimpleNamespace(
+                    language="ta", language_probability=0.93
+                )
+
+        backend._model = _FakeTamilModel()
+        out_ta = backend.transcribe(np.zeros(8000, dtype=np.float32), beam_size=2)
+        self.assertEqual(calls, [None])
+        self.assertEqual(backend.last_language, "ta")
+        self.assertEqual([s.text for s in out_ta], [" வணக்கம்"])
 
 
 if __name__ == "__main__":

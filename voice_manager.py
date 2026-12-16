@@ -158,6 +158,8 @@ def resolve_voice_paths(voice_id: str) -> Tuple[Optional[str], Optional[str]]:
     """Return (onnx_path, json_path) for given voice_id, preferring medium/high-quality
     models across all search directories before falling back to low-quality models."""
     vid = (voice_id or "libritts").lower().strip()
+    if vid in ("libritts_r", "default"):
+        vid = "libritts"
     candidates = VOICE_FILE_CANDIDATES.get(
         vid,
         [f"{vid}-medium.onnx", f"en_US-{vid}-medium.onnx", f"{vid}.onnx", f"en_US-{vid}-low.onnx"],
@@ -591,17 +593,31 @@ def _play_wav_with_fallback(
     active_gen: int,
     blocking: bool = True,
 ) -> bool:
-    """Play WAV via aplay first, falling back to paplay/pw-play if aplay returns non-zero."""
+    """Play WAV via aplay first, falling back to paplay/pw-play if unavailable or failing."""
     global _current_play_proc
-    with _speech_lock:
-        if active_gen != _speech_gen:
-            return False
-        _current_play_proc = subprocess.Popen(
-            ["aplay", "-q", wav_path],
-            stderr=subprocess.DEVNULL,
-        )
-        play_proc = _current_play_proc
-    if blocking:
+    players = [
+        cmd
+        for cmd in (["aplay", "-q", wav_path], ["paplay", wav_path], ["pw-play", wav_path])
+        if cmd[0] == "aplay" or shutil.which(cmd[0])
+    ]
+    for idx, cmd in enumerate(players):
+        if idx == 0 and cmd[0] == "aplay" and not shutil.which("aplay"):
+            continue
+        with _speech_lock:
+            if active_gen != _speech_gen:
+                return False
+            try:
+                _current_play_proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL if cmd[0] != "aplay" else None,
+                    stderr=subprocess.DEVNULL,
+                )
+            except FileNotFoundError:
+                _current_play_proc = None
+                continue
+            play_proc = _current_play_proc
+        if not blocking:
+            return True
         rc = play_proc.wait()
         with _speech_lock:
             if _current_play_proc is play_proc:
@@ -611,31 +627,142 @@ def _play_wav_with_fallback(
         eff_rc = rc if isinstance(rc, int) else (
             play_proc.returncode if isinstance(getattr(play_proc, "returncode", 0), int) else 0
         )
-        if eff_rc != 0:
-            for alt_cmd in (["paplay", wav_path], ["pw-play", wav_path]):
-                if shutil.which(alt_cmd[0]):
-                    with _speech_lock:
-                        if active_gen != _speech_gen:
-                            return False
-                        _current_play_proc = subprocess.Popen(
-                            alt_cmd,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                        )
-                        alt_proc = _current_play_proc
-                    alt_rc = alt_proc.wait()
-                    with _speech_lock:
-                        if _current_play_proc is alt_proc:
-                            _current_play_proc = None
-                    if active_gen != _speech_gen:
-                        return False
-                    eff_alt = alt_rc if isinstance(alt_rc, int) else (
-                        alt_proc.returncode if isinstance(getattr(alt_proc, "returncode", 0), int) else 0
-                    )
-                    if eff_alt == 0:
-                        return True
+        if eff_rc == 0:
+            return True
+    return False
+
+
+def _synthesize_piper_to_wav(
+    piper: str,
+    onnx: str,
+    cfg: Optional[str],
+    text: str,
+    wav_path: str,
+    *,
+    active_gen: int,
+    length_scale: float,
+    noise_scale: float,
+    noise_w: float,
+    sentence_silence: float,
+) -> bool:
+    """Synthesize text to wav_path using Piper, respecting active_gen interruption."""
+    global _current_synth_proc
+    cmd = [piper, "--model", onnx, "--output_file", wav_path]
+    if cfg:
+        cmd.extend(["--config", cfg])
+    if length_scale != 1.0:
+        cmd.extend(["--length_scale", str(length_scale)])
+    if noise_scale != 0.667:
+        cmd.extend(["--noise_scale", str(noise_scale)])
+    if noise_w != 0.8:
+        cmd.extend(["--noise_w", str(noise_w)])
+    if sentence_silence >= 0.0:
+        cmd.extend(["--sentence_silence", str(sentence_silence)])
+
+    try:
+        with _speech_lock:
+            if active_gen != _speech_gen:
+                return False
+            _current_synth_proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            synth_proc = _current_synth_proc
+        synth_proc.communicate(input=text, timeout=20)
+        with _speech_lock:
+            if _current_synth_proc is synth_proc:
+                _current_synth_proc = None
+            if active_gen != _speech_gen:
+                return False
+
+        if synth_proc.returncode == 0 and os.path.exists(wav_path) and os.path.getsize(wav_path) > 44:
+            return True
+        print(f"[VoiceManager] Piper synthesis returned code {synth_proc.returncode}; skipping espeak-ng")
+        return False
+    except Exception as e:
+        with _speech_lock:
+            _current_synth_proc = None
+        if active_gen != _speech_gen:
             return False
-    return True
+        print(f"[VoiceManager] Piper synthesis failed ({e}); skipping espeak-ng")
+        return False
+
+
+def _resolve_tts_prosody(
+    persona_id: str,
+    voice_id: Optional[str],
+    speed: Optional[float],
+    length_scale: Optional[float],
+    noise_scale: Optional[float],
+    sentence_silence: Optional[float],
+) -> Tuple[str, float, float, float, float]:
+    p = persona_manager.get_persona(persona_id)
+    resolved_voice = (voice_id or (p.voice_id if p else "libritts")).lower()
+    base_len = length_scale if length_scale is not None else (p.voice_length_scale if p else DEFAULT_LENGTH_SCALE)
+    eff_speed = float(speed) if (speed is not None and speed > 0) else 1.0
+    eff_length_scale = round(max(0.4, min(2.5, float(base_len) / eff_speed)), 3)
+    eff_noise_scale = float(noise_scale if noise_scale is not None else (p.voice_noise_scale if p else DEFAULT_NOISE_SCALE))
+    eff_sentence_silence = float(DEFAULT_SENTENCE_SILENCE if sentence_silence is None else sentence_silence)
+    return resolved_voice, eff_length_scale, eff_noise_scale, DEFAULT_NOISE_W, eff_sentence_silence
+
+
+def synthesize_to_wav(
+    text: str,
+    persona_id: str = "jarvis",
+    wav_path: str = "/tmp/jarvis_warmup.wav",
+    voice_id: Optional[str] = None,
+    speed: Optional[float] = None,
+    length_scale: Optional[float] = None,
+    noise_scale: Optional[float] = None,
+    sentence_silence: Optional[float] = None,
+    lang_code: Optional[str] = None,
+    gen_token: Optional[int] = None,
+) -> bool:
+    """Synthesize speech offline to wav_path using local Piper ONNX without playing audio."""
+    raw_clean = sanitize_spoken_text(text)
+    if not raw_clean:
+        return True
+    piper = find_piper_binary()
+    if not piper:
+        return False
+    with _speech_lock:
+        active_gen = _speech_gen if gen_token is None else gen_token
+        if active_gen != _speech_gen:
+            return False
+
+    resolved_voice, eff_length_scale, eff_noise_scale, eff_noise_w, eff_sentence_silence = _resolve_tts_prosody(
+        persona_id, voice_id, speed, length_scale, noise_scale, sentence_silence
+    )
+    hint_lang = lang_code or get_active_tts_language()
+    script_lang = detect_script_language(raw_clean)
+    detected_lang = detect_spoken_language(raw_clean, hint_lang=hint_lang)
+    non_en_lang = detected_lang if (detected_lang and detected_lang != "en") else script_lang
+
+    onnx, cfg = resolve_multilingual_voice_paths(non_en_lang) if non_en_lang else (None, None)
+    clean_text = raw_clean
+    if not onnx:
+        clean_text = prepare_tts_text(raw_clean)
+        if not clean_text:
+            return True
+        onnx, cfg = resolve_voice_paths(resolved_voice)
+    if not onnx:
+        return False
+
+    return _synthesize_piper_to_wav(
+        piper,
+        onnx,
+        cfg,
+        clean_text,
+        wav_path,
+        active_gen=active_gen,
+        length_scale=eff_length_scale,
+        noise_scale=eff_noise_scale,
+        noise_w=eff_noise_w,
+        sentence_silence=eff_sentence_silence,
+    )
 
 
 def synthesize_and_play(
@@ -660,7 +787,7 @@ def synthesize_and_play(
       3) Local espeak-ng / espeak fallback
       4) Offline phonetic transliteration onto local Piper as last resort.
     """
-    global _current_play_proc, _current_synth_proc
+    global _current_play_proc
     raw_clean = sanitize_spoken_text(text)
     if not raw_clean:
         return True
@@ -680,14 +807,9 @@ def synthesize_and_play(
         if active_gen != _speech_gen:
             return False
 
-    p = persona_manager.get_persona(persona_id)
-    resolved_voice = (voice_id or (p.voice_id if p else "libritts")).lower()
-    base_len = length_scale if length_scale is not None else (p.voice_length_scale if p else DEFAULT_LENGTH_SCALE)
-    eff_speed = float(speed) if (speed is not None and speed > 0) else 1.0
-    eff_length_scale = round(max(0.4, min(2.5, float(base_len) / eff_speed)), 3)
-    eff_noise_scale = float(noise_scale if noise_scale is not None else (p.voice_noise_scale if p else DEFAULT_NOISE_SCALE))
-    eff_noise_w = DEFAULT_NOISE_W
-    eff_sentence_silence = float(DEFAULT_SENTENCE_SILENCE if sentence_silence is None else sentence_silence)
+    resolved_voice, eff_length_scale, eff_noise_scale, eff_noise_w, eff_sentence_silence = _resolve_tts_prosody(
+        persona_id, voice_id, speed, length_scale, noise_scale, sentence_silence
+    )
 
     piper = find_piper_binary()
     onnx: Optional[str] = None
@@ -726,48 +848,21 @@ def synthesize_and_play(
 
     # Piper path (runs native neural model first when available)
     if piper and onnx:
-        cmd = [piper, "--model", onnx, "--output_file", wav_path]
-        if cfg:
-            cmd.extend(["--config", cfg])
-        if eff_length_scale != 1.0:
-            cmd.extend(["--length_scale", str(eff_length_scale)])
-        if eff_noise_scale != 0.667:
-            cmd.extend(["--noise_scale", str(eff_noise_scale)])
-        if eff_noise_w != 0.8:
-            cmd.extend(["--noise_w", str(eff_noise_w)])
-        if eff_sentence_silence >= 0.0:
-            cmd.extend(["--sentence_silence", str(eff_sentence_silence)])
-
-        try:
-            with _speech_lock:
-                if active_gen != _speech_gen:
-                    return False
-                _current_synth_proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                )
-                synth_proc = _current_synth_proc
-            synth_proc.communicate(input=clean_text, timeout=20)
-            with _speech_lock:
-                if _current_synth_proc is synth_proc:
-                    _current_synth_proc = None
-                if active_gen != _speech_gen:
-                    return False
-
-            if synth_proc.returncode == 0 and os.path.exists(wav_path) and os.path.getsize(wav_path) > 44:
-                return _play_wav_with_fallback(wav_path, active_gen=active_gen, blocking=blocking)
-            print(f"[VoiceManager] Piper synthesis returned code {synth_proc.returncode}; skipping espeak-ng")
+        ok = _synthesize_piper_to_wav(
+            piper,
+            onnx,
+            cfg,
+            clean_text,
+            wav_path,
+            active_gen=active_gen,
+            length_scale=eff_length_scale,
+            noise_scale=eff_noise_scale,
+            noise_w=eff_noise_w,
+            sentence_silence=eff_sentence_silence,
+        )
+        if not ok:
             return False
-        except Exception as e:
-            with _speech_lock:
-                _current_synth_proc = None
-            if active_gen != _speech_gen:
-                return False
-            print(f"[VoiceManager] Piper synthesis failed ({e}); skipping espeak-ng")
-            return False
+        return _play_wav_with_fallback(wav_path, active_gen=active_gen, blocking=blocking)
 
     # Fallback to espeak-ng only when Piper isn't available or a voice model isn't found
     if espeak:
