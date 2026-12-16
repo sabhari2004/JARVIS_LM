@@ -57,7 +57,7 @@ VOICE_FILE_CANDIDATES = {
     ],
 }
 
-DEFAULT_SENTENCE_SILENCE = float(os.environ.get("JARVIS_TTS_SENTENCE_SILENCE", "0.18"))
+DEFAULT_SENTENCE_SILENCE = float(os.environ.get("JARVIS_TTS_SENTENCE_SILENCE", "0.20"))
 DEFAULT_NOISE_SCALE = float(os.environ.get("JARVIS_TTS_NOISE_SCALE", "0.667"))
 DEFAULT_NOISE_W = float(os.environ.get("JARVIS_TTS_NOISE_W", "0.8"))
 DEFAULT_LENGTH_SCALE = float(os.environ.get("JARVIS_TTS_LENGTH_SCALE", "1.0"))
@@ -261,9 +261,89 @@ def transliterate_tamil_to_tanglish(text: str) -> str:
     return "".join(out)
 
 
+_DEVANAGARI_VOWELS = {
+    "अ": "a", "आ": "aa", "इ": "i", "ई": "ee", "उ": "u", "ऊ": "oo",
+    "ऋ": "ri", "ए": "e", "ऐ": "ai", "ओ": "o", "औ": "au", "अं": "am", "अः": "ah",
+}
+_DEVANAGARI_CONSONANTS = {
+    "क": "k", "ख": "kh", "ग": "g", "घ": "gh", "ङ": "ng",
+    "च": "ch", "छ": "chh", "ज": "j", "झ": "jh", "ञ": "nj",
+    "ट": "t", "ठ": "th", "ड": "d", "ढ": "dh", "ण": "n",
+    "त": "t", "थ": "th", "द": "d", "ध": "dh", "न": "n",
+    "प": "p", "फ": "ph", "ब": "b", "भ": "bh", "म": "m",
+    "य": "y", "र": "r", "ल": "l", "व": "v", "श": "sh", "ष": "sh", "स": "s", "ह": "h",
+    "क़": "q", "ख़": "kh", "ग़": "gh", "ज़": "z", "ड़": "r", "ढ़": "rh", "फ़": "f",
+}
+_DEVANAGARI_MATRAS = {
+    "ा": "aa", "ि": "i", "ी": "ee", "ु": "u", "ू": "oo", "ृ": "ri",
+    "े": "e", "ै": "ai", "ो": "o", "ौ": "au", "ं": "n", "ँ": "n", "ः": "h", "्": "",
+}
+
+
+def transliterate_devanagari_to_hinglish(text: str) -> str:
+    """Convert Devanagari (Hindi) script into pronounceable Latin phonetics for English Piper fallback."""
+    if not any("\u0900" <= ch <= "\u097F" for ch in (text or "")):
+        return text
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in _DEVANAGARI_VOWELS:
+            out.append(_DEVANAGARI_VOWELS[ch])
+        elif ch in _DEVANAGARI_CONSONANTS:
+            base = _DEVANAGARI_CONSONANTS[ch]
+            nxt = text[i + 1] if i + 1 < n else ""
+            if nxt in _DEVANAGARI_MATRAS:
+                out.append(base + _DEVANAGARI_MATRAS[nxt])
+                i += 1
+            else:
+                out.append(base + "a")
+        elif ch not in _DEVANAGARI_MATRAS:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def detect_script_language(text: str) -> Optional[str]:
+    """Detect non-English script code ('ta', 'hi', 'ml', 'te', 'kn', 'ar') when present."""
+    for ch in (text or ""):
+        if "\u0B80" <= ch <= "\u0BFF":
+            return "ta"
+        if "\u0900" <= ch <= "\u097F":
+            return "hi"
+        if "\u0D00" <= ch <= "\u0D7F":
+            return "ml"
+        if "\u0C00" <= ch <= "\u0C7F":
+            return "te"
+        if "\u0C80" <= ch <= "\u0CFF":
+            return "kn"
+        if "\u0600" <= ch <= "\u06FF":
+            return "ar"
+    return None
+
+
+def resolve_multilingual_voice_paths(lang_code: str) -> Tuple[Optional[str], Optional[str]]:
+    """Locate an installed Piper ONNX voice matching an ISO language code (e.g. hi, es, fr, de)."""
+    if lang_code == "ta":
+        return resolve_tamil_voice_paths()
+    for d in VOICE_SEARCH_DIRS:
+        if not os.path.isdir(d):
+            continue
+        for pat in (f"{lang_code}_*.onnx", f"{lang_code}-*.onnx"):
+            matches = sorted(glob.glob(os.path.join(d, pat)))
+            if matches:
+                chosen = matches[0]
+                cfg = chosen + ".json"
+                return chosen, (cfg if os.path.isfile(cfg) else None)
+    return None, None
+
+
 def prepare_tts_text(text: str) -> str:
-    """Prepare English/Tanglish/Tamil text for smooth Piper en_US pronunciation."""
-    cleaned = transliterate_tamil_to_tanglish(sanitize_spoken_text(text))
+    """Prepare English/Tanglish/Tamil/Hindi text for smooth Piper en_US pronunciation."""
+    cleaned = transliterate_devanagari_to_hinglish(
+        transliterate_tamil_to_tanglish(sanitize_spoken_text(text))
+    )
     if not cleaned:
         return ""
     tokens = []
@@ -280,11 +360,18 @@ def prepare_tts_text(text: str) -> str:
 
 
 def is_speaking() -> bool:
-    """Return True if TTS synthesis or audio playback is currently active."""
+    """Return True ONLY when TTS synthesis or playback is actually happening
+    (or queued/playing inside SpeechStreamer after at least one sentence started)."""
     with _speech_lock:
         if _current_play_proc and _current_play_proc.poll() is None:
             return True
         if _current_synth_proc and _current_synth_proc.poll() is None:
+            return True
+        if (
+            _active_streamer is not None
+            and not _active_streamer._done.is_set()
+            and getattr(_active_streamer, "_has_started_output", False)
+        ):
             return True
         return False
 
@@ -304,7 +391,7 @@ def _terminate_proc(proc: Optional[subprocess.Popen]) -> None:
     if proc and proc.poll() is None:
         try:
             proc.terminate()
-            proc.wait(timeout=0.5)
+            proc.wait(timeout=0.15)
         except Exception:
             try:
                 proc.kill()
@@ -352,7 +439,8 @@ def synthesize_and_play(
     if not raw_clean:
         return True
 
-    tamil_mode = has_tamil_script(raw_clean)
+    script_lang = detect_script_language(raw_clean)
+    tamil_mode = (script_lang == "ta") or has_tamil_script(raw_clean)
     if tamil_mode and not is_tamil_speech_enabled():
         print("[VoiceManager] Tamil speech output disabled (JARVIS_TAMIL_SPEECH=0)")
         return True
@@ -370,12 +458,15 @@ def synthesize_and_play(
     onnx: Optional[str] = None
     cfg: Optional[str] = None
     clean_text = raw_clean
+    espeak = shutil.which("espeak-ng") or shutil.which("espeak")
 
-    if tamil_mode:
-        onnx, cfg = resolve_tamil_voice_paths()
-        if not onnx:
-            # No Tamil Piper model installed; espeak-ng (-v ta) will be tried before phonetic fallback
-            clean_text = raw_clean
+    if script_lang:
+        onnx, cfg = resolve_multilingual_voice_paths(script_lang)
+        if not onnx and not espeak and script_lang in ("ta", "hi"):
+            # Neither native Piper model nor espeak-ng exists: speak via transliterated phonetic Piper fallback
+            clean_text = prepare_tts_text(raw_clean)
+            if clean_text:
+                onnx, cfg = resolve_voice_paths(resolved_voice)
     else:
         clean_text = prepare_tts_text(raw_clean)
         if not clean_text:
@@ -450,11 +541,10 @@ def synthesize_and_play(
             return False
 
     # Fallback to espeak-ng only when Piper isn't available or a voice model isn't found
-    espeak = shutil.which("espeak-ng") or shutil.which("espeak")
     if espeak:
         try:
-            if tamil_mode:
-                espeak_voice = "ta"
+            if script_lang:
+                espeak_voice = script_lang
                 espeak_text = raw_clean
             else:
                 espeak_voice = "en-us+f3" if resolved_voice in ("libritts", "lessac") else "en-us+m3"
@@ -514,6 +604,7 @@ class SpeechStreamer:
         self._q: "queue.Queue[Optional[str]]" = queue.Queue()
         self._stopped = threading.Event()
         self._done = threading.Event()
+        self._has_started_output = False
         self.interrupted = False
         self._worker = threading.Thread(target=self._run, daemon=True)
         self._worker.start()
@@ -542,6 +633,7 @@ class SpeechStreamer:
                     if was_interrupted(self._gen):
                         self.interrupted = True
                     break
+                self._has_started_output = True
                 ok = synthesize_and_play(
                     sentence,
                     persona_id=self.persona_id,
@@ -577,8 +669,18 @@ class SpeechStreamer:
             m = _SENTENCE_SPLIT_RE.match(self._buf)
             if not m:
                 break
-            sentence = sanitize_spoken_text(m.group(1))
-            self._buf = self._buf[m.end():]
+            raw_part = m.group(1)
+            # Don't split on standalone list prefixes like "1." or "2." — wait for the actual clause text.
+            if re.fullmatch(r"\s*\d+[.)]?", raw_part):
+                next_m = _SENTENCE_SPLIT_RE.match(self._buf[m.end():])
+                if not next_m:
+                    break
+                combined = self._buf[: m.end() + next_m.end()]
+                sentence = sanitize_spoken_text(combined)
+                self._buf = self._buf[len(combined):]
+            else:
+                sentence = sanitize_spoken_text(raw_part)
+                self._buf = self._buf[m.end():]
             if sentence:
                 emitted.append(sentence)
                 self._q.put(sentence)

@@ -383,14 +383,14 @@ class TestAudioCaptureAndWhisperConfig(unittest.TestCase):
             jarvis._browser_tab_slots["song"] = {"url": None, "win_id": None}
             jarvis._browser_tab_slots["search"] = {"url": None, "win_id": None}
 
-        # 1) Song slot: first play opens dedicated window; second play reuses same window in-place
+        # 1) Song slot: default opens a tab in existing browser (NOT a separate window), tracks win_id, and reuses in-place
         with patch.dict(os.environ, {"DISPLAY": ":0"}), \
              patch("jarvis.shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name in ("wmctrl", "firefox") else None), \
              patch("jarvis._list_browser_window_ids", side_effect=[[], ["0x0a00001"]]), \
              patch("jarvis._launch_browser_url", return_value=True) as launch_mock:
             ok1 = jarvis.open_url_in_slot("song", "https://www.youtube.com/watch?v=11111111111")
         self.assertTrue(ok1)
-        launch_mock.assert_called_once_with("https://www.youtube.com/watch?v=11111111111", new_window=True)
+        launch_mock.assert_called_once_with("https://www.youtube.com/watch?v=11111111111", new_window=False, new_tab=True)
         self.assertEqual(jarvis._browser_tab_slots["song"]["win_id"], "0x0a00001")
 
         with patch("jarvis._navigate_existing_window", return_value=True) as nav_mock, \
@@ -400,16 +400,33 @@ class TestAudioCaptureAndWhisperConfig(unittest.TestCase):
         nav_mock.assert_called_once_with("0x0a00001", "https://www.youtube.com/watch?v=22222222222")
         launch_mock2.assert_not_called()
 
-        # 2) Search slot: reuses search tab until user explicitly asks for a new tab
+        # 2) Search slot: reuses search tab; 'new tab' stays in existing browser; 'new window' opens separate window
         fake_win = MagicMock()
         with patch("jarvis.respond"), \
              patch("jarvis.open_url_browser", return_value=True) as open_mock:
             jarvis.handle_web_search(fake_win, "search python decorators")
             jarvis.handle_web_search(fake_win, "search rust tutorials in a new tab")
+            jarvis.handle_web_search(fake_win, "open new tab")
+            jarvis.handle_web_search(fake_win, "open new window")
+            jarvis.handle_app_command(fake_win, "open chatgpt in a new window")
         self.assertEqual(open_mock.call_args_list[0][1], {"slot": "search", "new_tab": False})
-        self.assertIn("search_query" if False else "q=python%20decorators", open_mock.call_args_list[0][0][0])
+        self.assertIn("q=python%20decorators", open_mock.call_args_list[0][0][0])
         self.assertEqual(open_mock.call_args_list[1][1], {"slot": "search", "new_tab": True})
         self.assertIn("q=rust%20tutorials", open_mock.call_args_list[1][0][0])
+        self.assertEqual(open_mock.call_args_list[2][0], ("",))
+        self.assertEqual(open_mock.call_args_list[2][1], {"new_tab": True})
+        self.assertEqual(open_mock.call_args_list[3][0], ("",))
+        self.assertEqual(open_mock.call_args_list[3][1], {"new_window": True})
+        self.assertEqual(open_mock.call_args_list[4][1], {"slot": "search", "new_tab": False, "new_window": True})
+
+        # Verify Firefox uses --new-tab for tabs and --new-window ONLY when new_window=True
+        with patch("jarvis.ensure_browser_autoplay", return_value={"browser": "firefox", "launch_flags": [], "executable": "/usr/bin/firefox"}), \
+             patch("jarvis.shutil.which", side_effect=lambda n: "/usr/bin/firefox" if n == "firefox" else None), \
+             patch("jarvis.subprocess.Popen") as ff_popen:
+            jarvis._launch_browser_url("https://chatgpt.com", new_window=False, new_tab=True)
+            jarvis._launch_browser_url("https://chatgpt.com", new_window=True, new_tab=False)
+        self.assertEqual(ff_popen.call_args_list[0][0][0], ["firefox", "--new-tab", "https://chatgpt.com"])
+        self.assertEqual(ff_popen.call_args_list[1][0][0], ["firefox", "--new-window", "https://chatgpt.com"])
 
     def test_tanglish_understanding_and_fluent_tts_pronunciation(self):
         import jarvis
@@ -691,6 +708,590 @@ class TestAudioCaptureAndWhisperConfig(unittest.TestCase):
         open_mock.assert_called_once()
         self.assertEqual(open_mock.call_args[1], {"slot": "search", "new_tab": False})
         self.assertIn(curr_year, respond_mock2.call_args[0][1])
+
+    def test_screenshot_fixes_model_awareness_cli_terminal_typing_and_hud(self):
+        import jarvis
+
+        # 1) HUD CSS ensures #log never overlaps #caption and includes PERSONA/MODEL badges
+        self.assertIn("bottom: 168px", jarvis.HTML_GUI)
+        self.assertIn('id="b-persona"', jarvis.HTML_GUI)
+        self.assertIn('id="b-model"', jarvis.HTML_GUI)
+
+        # 2) 'what are you doing' does not collide with 'what are you'; model query returns real stack
+        doing = jarvis.fast_reply("what are you doing")
+        self.assertIsNotNone(doing)
+        self.assertNotIn("desktop companion", doing.lower())
+
+        model_ans = jarvis.fast_reply("which model are you currently using")
+        self.assertIsNotNone(model_ans)
+        self.assertIn(jarvis.OLLAMA_MODEL, model_ans)
+        self.assertIn(jarvis.WHISPER_MODEL, model_ans)
+        self.assertIn(jarvis.current_voice(), model_ans)
+
+        # 3) CLI binary launch & 'open agy in terminal' / 'agy in the terminal'
+        fake_win = MagicMock()
+        for phrase in ("can you open agy in terminal", "agy in the terminal"):
+            with patch("jarvis.access_level", return_value="FULL"), \
+                 patch("jarvis.find_cli_app", return_value="/home/sabhari/.local/bin/agy"), \
+                 patch("jarvis._launch_cli_in_terminal", return_value=(True, ["/usr/bin/gnome-terminal", "--", "bash", "-lc", "agy; exec bash"])) as term_mock, \
+                 patch("jarvis.respond") as resp_mock, \
+                 patch("jarvis.ollama_service.decide_action") as llm_mock:
+                jarvis._process_command(phrase, fake_win)
+            llm_mock.assert_not_called()
+            term_mock.assert_called_once_with("agy")
+            self.assertIn("opening agy in terminal", resp_mock.call_args[0][1].lower())
+
+        # 'open agy' finds CLI binary via find_cli_app instead of 'App Not Found'
+        with patch("jarvis.find_app", return_value=None), \
+             patch("jarvis.find_cli_app", return_value="/home/sabhari/.local/bin/agy"), \
+             patch("jarvis._launch_cli_in_terminal", return_value=(True, [])) as term_mock2, \
+             patch("jarvis.respond") as resp_mock2:
+            jarvis._process_command("open agy", fake_win)
+        term_mock2.assert_called_once_with("/home/sabhari/.local/bin/agy")
+        self.assertNotIn("couldn't find an application", resp_mock2.call_args[0][1].lower())
+
+        # 4) 'type agy in the terminal' focuses terminal and types only 'agy'
+        with patch("jarvis._focus_window_hint", return_value=True) as focus_mock, \
+             patch("jarvis._type_text", return_value=True) as type_mock, \
+             patch("jarvis.ui_message") as ui_msg_mock, \
+             patch("jarvis.ui_status"):
+            jarvis._process_command("type agy in the terminal", fake_win)
+        focus_mock.assert_called_once_with("terminal")
+        type_mock.assert_called_once_with("agy")
+        self.assertEqual(ui_msg_mock.call_args[0][2], "[typed in terminal] agy")
+
+    def test_universal_typing_terminal_model_queries_mic_toggle_and_audio_norm(self):
+        import numpy as np
+        import jarvis
+
+        fake_win = MagicMock()
+        # 1) Universal typing targets (arbitrary apps/open windows + leading 'in <app>, type ...' + press enter)
+        with patch("jarvis._list_open_window_titles", return_value=["0x1 0 host my obsidian vault"]), \
+             patch("jarvis._focus_window_hint", return_value=True) as focus_mock, \
+             patch("jarvis._type_text", return_value=True) as type_mock, \
+             patch("jarvis.shutil.which", return_value="/usr/bin/xdotool"), \
+             patch("jarvis.subprocess.run") as run_mock, \
+             patch("jarvis.ui_message"), \
+             patch("jarvis.ui_status"):
+            jarvis._process_command("type daily notes in obsidian and press enter", fake_win)
+        focus_mock.assert_called_once_with("obsidian")
+        type_mock.assert_called_once_with("daily notes")
+        run_mock.assert_called_once_with(["xdotool", "key", "Return"], capture_output=True, timeout=2)
+
+        with patch("jarvis._focus_window_hint", return_value=True) as focus_mock2, \
+             patch("jarvis._type_text", return_value=True) as type_mock2, \
+             patch("jarvis.ui_message"), \
+             patch("jarvis.ui_status"):
+            jarvis._process_command("in the terminal, type git status", fake_win)
+        focus_mock2.assert_called_once_with("terminal")
+        type_mock2.assert_called_once_with("git status")
+
+        # Regular prose with 'in the ...' does not get stripped as a window target
+        text_plain, tgt_plain, enter_plain = jarvis._parse_typing_payload("hello in the morning")
+        self.assertEqual((text_plain, tgt_plain, enter_plain), ("hello in the morning", None, False))
+
+        # 2) 'open terminal and run <cmd>' stays unified and launches inside terminal
+        with patch("jarvis.access_level", return_value="FULL"), \
+             patch("jarvis.find_cli_app", return_value="/usr/bin/htop"), \
+             patch("jarvis._launch_cli_in_terminal", return_value=(True, [])) as term_mock, \
+             patch("jarvis.respond") as resp_mock, \
+             patch("jarvis.ollama_service.decide_action") as llm_mock:
+            jarvis._process_command("open terminal and run htop", fake_win)
+        llm_mock.assert_not_called()
+        term_mock.assert_called_once_with("htop")
+        self.assertIn("opening htop in terminal", resp_mock.call_args[0][1].lower())
+
+        # 3) Universal natural model/stack phrasing
+        for q in (
+            "tell me what llm you are running",
+            "which whisper model do you use",
+            "what ai model is currently active",
+        ):
+            ans = jarvis.fast_reply(jarvis.normalize(q))
+            self.assertIsNotNone(ans, msg=f"Missed model query: {q!r}")
+            self.assertIn(jarvis.OLLAMA_MODEL, ans)
+
+        # 4) Low-gain laptop mic audio normalization removes DC offset and boosts peak safely
+        quiet = np.full(1600, 0.02, dtype=np.float32) + np.sin(np.linspace(0, 20, 1600, dtype=np.float32)) * np.float32(0.05)
+        boosted = jarvis.normalize_audio_for_stt(quiet)
+        self.assertLess(abs(float(np.mean(boosted))), 1e-4)
+        self.assertGreater(float(np.max(np.abs(boosted))), 0.6)
+        self.assertLessEqual(float(np.max(np.abs(boosted))), 1.0)
+
+        # 5) Chat-first mic pause toggle in HUD & API
+        self.assertIn('id="btn-mic"', jarvis.HTML_GUI)
+        jarvis.set_mic_muted(False)
+        self.assertFalse(jarvis.is_mic_muted())
+        self.assertTrue(jarvis.Api().toggle_mic())
+        self.assertTrue(jarvis.is_mic_muted())
+        jarvis.set_mic_muted(False)
+
+    def test_offline_human_speed_voice_to_type_plugin(self):
+        import jarvis
+
+        # 1) Dictation cue formatting (offline) & human-speed delay profile validation
+        self.assertEqual(
+            jarvis._format_dictation_text("hello comma world period new line second line question mark"),
+            "hello, world.\nsecond line?",
+        )
+        d_low, gap_plain = jarvis.compute_human_typing_delay_ms("abc", speed="human")
+        d_punct, gap_punct = jarvis.compute_human_typing_delay_ms("A.", speed="human")
+        self.assertGreaterEqual(d_low, 42)
+        self.assertLessEqual(d_low, 130)
+        self.assertGreater(gap_punct, 0.1)
+
+        # 2) _type_text uses xdotool bursts + human delays + Return for newlines (zero network calls)
+        fake_win = MagicMock()
+        with patch("jarvis.shutil.which", return_value="/usr/bin/xdotool"), \
+             patch("jarvis.time.sleep"), \
+             patch("jarvis.subprocess.run", return_value=MagicMock(returncode=0)) as run_mock:
+            ok = jarvis._type_text("hi\nbye", speed="human")
+        self.assertTrue(ok)
+        calls = [c[0][0] for c in run_mock.call_args_list]
+        self.assertTrue(any(c == ["xdotool", "key", "Return"] for c in calls))
+        self.assertTrue(any(c[:4] == ["xdotool", "type", "--clearmodifiers", "--delay"] for c in calls))
+
+        # 3) Live offline voice-to-type session: activate -> dictate multiple turns -> auto-space -> stop typing
+        jarvis.set_typing_mode(False)
+        self.assertIn('id="btn-type"', jarvis.HTML_GUI)
+        try:
+            with patch("jarvis.respond"):
+                jarvis._process_command("voice to type", fake_win)
+            self.assertTrue(jarvis.typing_mode_on())
+
+            # First spoken sentence -> typed without leading space
+            with patch("jarvis.time.sleep"), \
+                 patch("jarvis._type_text", return_value=True) as t_mock1, \
+                 patch("jarvis.ui_message"), \
+                 patch("jarvis.ui_status"), \
+                 patch("jarvis.ollama_service.decide_action") as llm_mock:
+                jarvis._process_command("First line period new line", fake_win)
+            llm_mock.assert_not_called()
+            t_mock1.assert_called_once_with("First line.\n", add_leading_space=False)
+
+            # Second spoken sentence after newline -> no extra space added
+            with patch("jarvis.time.sleep"), \
+                 patch("jarvis._type_text", return_value=True) as t_mock2, \
+                 patch("jarvis.ui_message"), \
+                 patch("jarvis.ui_status"):
+                jarvis._process_command("Second sentence", fake_win)
+            t_mock2.assert_called_once_with("Second sentence", add_leading_space=False)
+
+            # Third spoken chunk without newline -> automatic space separation!
+            with patch("jarvis.time.sleep"), \
+                 patch("jarvis._type_text", return_value=True) as t_mock3, \
+                 patch("jarvis.ui_message"), \
+                 patch("jarvis.ui_status"):
+                jarvis._process_command("continues smoothly", fake_win)
+            t_mock3.assert_called_once_with("continues smoothly", add_leading_space=True)
+
+            # HUD TYPE toggle while mic was paused unmutes mic for instant offline dictation
+            jarvis.set_typing_mode(False)
+            jarvis.set_mic_muted(True)
+            self.assertTrue(jarvis.Api().toggle_typing_plugin())
+            self.assertTrue(jarvis.typing_mode_on())
+            self.assertFalse(jarvis.is_mic_muted())
+            self.assertIn("cmd.blur()", jarvis.HTML_GUI)
+
+            # Never types into JARVIS's own chat box when JARVIS window itself has focus
+            with patch("jarvis._is_self_window_focused", return_value=True), \
+                 patch("jarvis._type_text") as t_self_mock, \
+                 patch("jarvis.ui_message") as ui_msg_self, \
+                 patch("jarvis.ui_status"):
+                jarvis._process_command("should not type inside chat", fake_win, source="voice")
+            t_self_mock.assert_not_called()
+            self.assertIn("click into an external window", ui_msg_self.call_args[0][2].lower())
+
+            # Chat-box submissions while TYPE is ON behave as normal chat/commands, not dictation echo
+            with patch("jarvis._type_text") as t_chat_mock, \
+                 patch("jarvis.fast_reply", return_value="Hey! How can I help?"), \
+                 patch("jarvis.respond") as resp_chat:
+                jarvis._process_command("hello", fake_win, source="chat")
+            t_chat_mock.assert_not_called()
+            resp_chat.assert_called_once()
+
+            # 'new terminal' & 'open new terminal' route cleanly to Terminal app instead of bash exit 127
+            self.assertEqual(jarvis.parse_app_command("new terminal"), ("open", "terminal"))
+            self.assertEqual(jarvis.parse_app_command("open new terminal"), ("open", "terminal"))
+
+            with patch("jarvis.respond"):
+                jarvis._process_command("stop typing", fake_win, source="chat")
+            self.assertFalse(jarvis.typing_mode_on())
+        finally:
+            jarvis.set_typing_mode(False)
+            jarvis.set_mic_muted(False)
+
+    def test_screenshot2_caption_layout_clean_search_summary_and_followup_recall(self):
+        import jarvis
+
+        # 1) Caption box fits 3 lines cleanly above input bar without horizontal slicing
+        self.assertIn("bottom: 148px", jarvis.HTML_GUI)
+        self.assertIn("bottom: 168px", jarvis.HTML_GUI)
+        self.assertIn("max-height: 70px", jarvis.HTML_GUI)
+        self.assertIn("-webkit-line-clamp: 3", jarvis.HTML_GUI)
+
+        fake_win = MagicMock()
+        orig_mem = list(jarvis.chat_memory)
+        orig_last_search = dict(jarvis._last_browser_search)
+        fake_results = {
+            "status": "success",
+            "results": [
+                {"title": "Attack on Titan", "snippet": "Dark fantasy action series", "url": "https://example.com/aot"},
+                {"title": "Demon Slayer", "snippet": "Supernatural sword-fighting anime", "url": "https://example.com/ds"},
+            ],
+            "message": "Attack on Titan — Dark fantasy action series",
+        }
+        try:
+            jarvis.chat_memory.clear()
+            jarvis._last_browser_search.update({"query": "", "url": "", "results": [], "summary": ""})
+
+            # 2) Clean query extraction + browser open + live info summary + chat_memory recording
+            with patch("jarvis.access_level", return_value="FULL"), \
+                 patch("jarvis.open_url_browser", return_value=True) as open_mock, \
+                 patch("jarvis.tool_registry.execute_tool", return_value=fake_results) as exec_mock, \
+                 patch("jarvis.mem_add_turn"), \
+                 patch("jarvis.respond") as resp_mock:
+                jarvis._process_command(
+                    "can you search the popular anime in browser and list it and also i want some info",
+                    fake_win,
+                    source="chat",
+                )
+            open_mock.assert_called_once()
+            opened_url = open_mock.call_args[0][0]
+            self.assertIn("google.com/search?q=popular%20anime", opened_url)
+            self.assertNotIn("also", opened_url.lower())
+            exec_mock.assert_called_once_with(
+                "jarvis",
+                "web_search_permission",
+                {"query": "popular anime"},
+                confirm_cb=jarvis._ui_confirm_cb,
+            )
+            self.assertEqual(jarvis._last_browser_search.get("query"), "popular anime")
+            spoken_texts = [c[0][1] for c in resp_mock.call_args_list]
+            self.assertTrue(any("Attack on Titan" in t for t in spoken_texts))
+
+            # 3) Follow-up phrases reuse _last_browser_search['query'] instead of asking for clarification
+            for follow in (
+                "list the info here with the list",
+                "i mean the information i asked you from the browser",
+            ):
+                with patch("jarvis.access_level", return_value="FULL"), \
+                     patch("jarvis.tool_registry.execute_tool", return_value=fake_results) as follow_exec, \
+                     patch("jarvis.mem_add_turn"), \
+                     patch("jarvis.respond") as follow_resp:
+                    jarvis._process_command(follow, fake_win, source="chat")
+                follow_exec.assert_called_once_with(
+                    "jarvis",
+                    "web_search_permission",
+                    {"query": "popular anime"},
+                    confirm_cb=jarvis._ui_confirm_cb,
+                )
+                self.assertIn("Attack on Titan", follow_resp.call_args[0][1])
+
+            # 4) Contextual 'yes' after a clarifying '?' reply must NOT be swallowed by fast_reply('Got it.')
+            jarvis.chat_memory.append({"role": "assistant", "content": "What information are you looking for?"})
+            with patch("jarvis.access_level", return_value="FULL"), \
+                 patch("jarvis.ollama_service.decide_action", return_value={"mode": "chat", "reply": "Here are the anime details."}) as llm_mock, \
+                 patch("jarvis.mem_add_turn"), \
+                 patch("jarvis.ui_status"), \
+                 patch("jarvis.respond") as yes_resp:
+                jarvis._process_command("yes", fake_win, source="chat")
+            llm_mock.assert_called_once()
+            self.assertNotEqual(yes_resp.call_args[0][1], "Got it.")
+        finally:
+            jarvis.chat_memory[:] = orig_mem
+            jarvis._last_browser_search.update(orig_last_search)
+
+    def test_screenshot3_real_file_create_location_recall_orb_clear_and_type_focus(self):
+        import os
+        import shutil
+        import tempfile
+        import jarvis
+
+        # 1) Orb spacing avoids colliding with #status and top title; send() keeps focus blurred when TYPE is ON
+        self.assertIn("cy = H / 2 - 48", jarvis.HTML_GUI)
+        self.assertIn("Math.min(W, H) * 0.225", jarvis.HTML_GUI)
+        self.assertIn("H - m - 10", jarvis.HTML_GUI)
+        self.assertNotIn("H - m - 150", jarvis.HTML_GUI)
+        self.assertIn("if (typingOn) cmd.blur();", jarvis.HTML_GUI)
+
+        fake_win = MagicMock()
+        orig_mem = list(jarvis.chat_memory)
+        orig_last_file = dict(jarvis._last_created_file)
+        tmpdir = tempfile.mkdtemp(dir=os.path.dirname(jarvis.__file__))
+        try:
+            jarvis.chat_memory.clear()
+            jarvis._last_created_file.update({"path": "", "folder": "", "content": ""})
+
+            # 2) 'create the text document and write hello it is from jarvis' creates a real file on disk
+            with patch("jarvis.access_level", return_value="FULL"), \
+                 patch("jarvis.user_folder", return_value=tmpdir), \
+                 patch("jarvis.mem_add_turn"), \
+                 patch("jarvis.mem_log_action"), \
+                 patch("jarvis.ollama_service.decide_action") as llm_mock, \
+                 patch("jarvis.respond") as resp_mock:
+                jarvis._process_command("create the text document and write hello it is from jarvis", fake_win, source="chat")
+
+            llm_mock.assert_not_called()
+            created_path = jarvis._last_created_file.get("path", "")
+            self.assertTrue(created_path.startswith(tmpdir))
+            self.assertTrue(os.path.exists(created_path))
+            with open(created_path, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "hello it is from jarvis")
+            self.assertIn(created_path, resp_mock.call_args[0][1])
+
+            # 3) Follow-up 'where the file is located' immediately answers with the exact created filepath
+            with patch("jarvis.mem_add_turn"), \
+                 patch("jarvis.ollama_service.decide_action") as llm_follow_mock, \
+                 patch("jarvis.respond") as loc_resp:
+                jarvis._process_command("where the file is located", fake_win, source="chat")
+            llm_follow_mock.assert_not_called()
+            self.assertIn(created_path, loc_resp.call_args[0][1])
+
+            # 4) Explicit named file on Desktop works cleanly too
+            with patch("jarvis.access_level", return_value="FULL"), \
+                 patch("jarvis.user_folder", return_value=tmpdir), \
+                 patch("jarvis.mem_add_turn"), \
+                 patch("jarvis.mem_log_action"), \
+                 patch("jarvis.respond") as named_resp:
+                jarvis._process_command("create a text file named greeting.txt on desktop and write hello desktop", fake_win, source="chat")
+            named_path = os.path.join(tmpdir, "greeting.txt")
+            self.assertTrue(os.path.exists(named_path))
+            with open(named_path, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "hello desktop")
+            self.assertIn(named_path, named_resp.call_args[0][1])
+        finally:
+            jarvis.chat_memory[:] = orig_mem
+            jarvis._last_created_file.update(orig_last_file)
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_browser_answer_in_jarvis_persisted_and_wmctrl_tab_recovery(self):
+        import jarvis
+
+        fake_win = MagicMock()
+        orig_mem = list(jarvis.chat_memory)
+        orig_last = dict(jarvis._last_browser_search)
+        fake_results = {
+            "status": "success",
+            "results": [
+                {"title": "Top Anime - MyAnimeList", "snippet": "Attack on Titan, Death Note, Demon Slayer", "url": "https://myanimelist.net/topanime.php"}
+            ],
+            "message": "Top Anime - MyAnimeList: Attack on Titan, Death Note, Demon Slayer",
+        }
+        try:
+            jarvis.chat_memory.clear()
+            jarvis._last_browser_search.update({"query": "", "url": "", "results": [], "summary": ""})
+
+            # 1) Direct 'search X using the browser and i want answer in the jarvis' answers cleanly in JARVIS
+            with patch("jarvis.access_level", return_value="FULL"), \
+                 patch("jarvis.open_url_browser", return_value=True) as open_mock, \
+                 patch("jarvis.tool_registry.execute_tool", return_value=fake_results), \
+                 patch("jarvis.mem_add_turn"), \
+                 patch("jarvis.mem_meta_set") as meta_set_mock, \
+                 patch("jarvis.ui_status"), \
+                 patch("jarvis.respond") as resp_mock:
+                jarvis._process_command(
+                    "search popular anime using the browser and i want answer in the jarvis",
+                    fake_win,
+                    source="chat",
+                )
+            self.assertIn("google.com/search?q=popular%20anime", open_mock.call_args[0][0])
+            self.assertIn("Attack on Titan", resp_mock.call_args[0][1])
+            meta_set_mock.assert_called()
+
+            # 2) Clear RAM _last_browser_search -> 'i search the info using the browser and i want answer in the jarvis'
+            #    recovers active Firefox tab title via wmctrl -l instead of failing or staying idle
+            jarvis._last_browser_search.update({"query": "", "url": "", "results": [], "summary": ""})
+            wmctrl_out = MagicMock(returncode=0, stdout="0x02a00003  0 host popular anime - Google Search — Mozilla Firefox\n")
+            with patch("jarvis.access_level", return_value="FULL"), \
+                 patch("jarvis.mem_meta_get", return_value=None), \
+                 patch("jarvis.shutil.which", side_effect=lambda cmd: "/usr/bin/wmctrl" if cmd == "wmctrl" else None), \
+                 patch("jarvis.subprocess.run", return_value=wmctrl_out), \
+                 patch("jarvis.tool_registry.execute_tool", return_value=fake_results) as exec_mock2, \
+                 patch("jarvis.mem_add_turn"), \
+                 patch("jarvis.mem_meta_set"), \
+                 patch("jarvis.ui_status"), \
+                 patch("jarvis.respond") as resp_mock2:
+                jarvis._process_command(
+                    "now i search the info using the browser and i want answer in the jarvis",
+                    fake_win,
+                    source="chat",
+                )
+            exec_mock2.assert_called_once_with(
+                "jarvis",
+                "web_search_permission",
+                {"query": "popular anime"},
+                confirm_cb=jarvis._ui_confirm_cb,
+            )
+            self.assertIn("Attack on Titan", resp_mock2.call_args[0][1])
+
+            # 3) YouTube 'search bar' phrase strips cleanly and TTS self-echo guard rejects JARVIS's own prompt
+            yt_intent = jarvis.fast_path_media_intent("in youtube search bar search for veezha veera")
+            self.assertIsNotNone(yt_intent)
+            self.assertEqual(yt_intent.get("query"), "veezha veera")
+
+            jarvis._record_tts_spoken("What is the file name and what type of file is it?")
+            with patch("jarvis.voice_manager.is_speaking", return_value=False):
+                self.assertTrue(jarvis._is_tts_echo("What's the file name, and what type of file is it?"))
+                self.assertFalse(jarvis._is_tts_echo("open youtube and play veezha veera"))
+        finally:
+            jarvis.chat_memory[:] = orig_mem
+            jarvis._last_browser_search.update(orig_last)
+
+    def test_screenshot4_wake_latency_trailing_trim_open_source_search_and_halfscreen_hud(self):
+        import numpy as np
+        import jarvis
+
+        # 1) Responsive half-screen CSS prevents #title ('J.A.R.V.I.S') overlapping #controls ('MIC: ON')
+        self.assertIn("@media (max-width: 1220px)", jarvis.HTML_GUI)
+        self.assertLessEqual(jarvis.WAKE_THRESHOLD, 0.25)
+        self.assertLessEqual(jarvis.WAKE_BEEP_MS, 80)
+
+        # 2) Quiet laptop mic speech is smoothly boosted for openWakeWord via EMA without amplifying silence
+        jarvis._VOICE_SESSION.reset_wake_envelope()
+        quiet_speech = np.full(jarvis.CHUNK, 160, dtype=np.int16)
+        boosted = quiet_speech
+        for _ in range(8):
+            boosted = jarvis._prepare_wake_chunk(quiet_speech)
+        self.assertGreater(float(np.mean(boosted)), float(np.mean(quiet_speech)) * 2.0)
+
+        pure_silence = np.full(jarvis.CHUNK, 10, dtype=np.int16)
+        untouched = jarvis._prepare_wake_chunk(pure_silence)
+        self.assertEqual(int(np.mean(untouched)), 10)
+        jarvis._VOICE_SESSION.reset_wake_envelope()
+
+        # 3) record_audio trims excessive dead trailing silence beyond 2 pad chunks to speed up Whisper
+        quiet = (np.full(jarvis.CHUNK, 40, dtype=np.int16)).tobytes()
+        speech = (np.full(jarvis.CHUNK, 950, dtype=np.int16)).tobytes()
+        stream_chunks = [quiet] * 5 + [speech] * 4 + [quiet] * 10
+
+        class _FakeMic:
+            def __init__(self, chunks):
+                self._it = iter(chunks)
+            def get_read_available(self):
+                return 0
+            def read(self, _n, exception_on_overflow=False):
+                return next(self._it)
+
+        arr = jarvis.record_audio(
+            _FakeMic(stream_chunks),
+            max_seconds=5,
+            silence_seconds=0.6,
+            start_timeout=4.0,
+            return_array=True,
+            pre_roll_ms=240,
+        )
+        self.assertIsNotNone(arr)
+        # 3 pre-roll + 4 speech + 2 trailing pad = 9 chunks (dead 0.6s trailing silence trimmed)
+        self.assertLessEqual(len(arr), 10 * jarvis.CHUNK)
+
+        # 4) 'open source Jarvis' + 'can you open it on GitHub?' preserves topic words & opens top GitHub repo
+        fake_win = MagicMock()
+        orig_mem = list(jarvis.chat_memory)
+        orig_last = dict(jarvis._last_browser_search)
+        gh_results = {
+            "status": "success",
+            "results": [
+                {"title": "awesome-jarvis", "snippet": "Open source AI Jarvis companion on GitHub", "url": "https://github.com/example/open-source-jarvis"}
+            ],
+            "message": "awesome-jarvis: Open source AI Jarvis companion",
+        }
+        try:
+            jarvis.chat_memory.clear()
+            with patch("jarvis.access_level", return_value="FULL"), \
+                 patch("jarvis.tool_registry.execute_tool", return_value=gh_results) as exec_mock, \
+                 patch("jarvis.open_url_browser", return_value=True) as open_mock, \
+                 patch("jarvis.mem_add_turn"), \
+                 patch("jarvis.mem_meta_set"), \
+                 patch("jarvis.ui_status"), \
+                 patch("jarvis.respond") as resp_mock:
+                jarvis._process_command(
+                    "search for open source Jarvis that is currently using in the highest repo, can you open it on GitHub?",
+                    fake_win,
+                    source="chat",
+                )
+            asked_query = exec_mock.call_args[0][2]["query"]
+            self.assertIn("open", asked_query)
+            self.assertIn("source", asked_query)
+            self.assertIn("jarvis", asked_query)
+            self.assertIn("github", asked_query)
+            self.assertEqual(open_mock.call_args[0][0], "https://github.com/example/open-source-jarvis")
+            self.assertIn("github.com/example/open-source-jarvis", resp_mock.call_args[0][1])
+        finally:
+            jarvis.chat_memory[:] = orig_mem
+            jarvis._last_browser_search.update(orig_last)
+
+    def test_openjarvis_voice_session_fast_reply_and_continuous_wake_seed(self):
+        import os
+        import numpy as np
+        import jarvis
+        import voice_session
+
+        # 1) OpenJarvis VoiceSession guardrail tuning picks fast multilingual 'base' + beam=1 on elevated pressure
+        vs = voice_session.VoiceSession(guardrail_fn=lambda: {"pressure": "elevated", "allow_gpu_whisper": False, "whisper_profile": {"cpu_threads": 4}})
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("JARVIS_WHISPER_MODEL", None)
+            os.environ.pop("JARVIS_WHISPER_BEAM", None)
+            prof = vs.resolve_runtime_stt_profile("small", "cpu", "int8", 6, 2)
+        self.assertEqual(prof["model"], "base")
+        self.assertEqual(prof["beam_size"], 1)
+
+        with patch.dict(os.environ, {"JARVIS_WHISPER_MODEL": "small", "JARVIS_WHISPER_BEAM": "2"}):
+            prof_ovr = vs.resolve_runtime_stt_profile("small", "cpu", "int8", 6, 2)
+        self.assertEqual(prof_ovr["model"], "small")
+        self.assertEqual(prof_ovr["beam_size"], 2)
+
+        # CTranslate2 compute type fallback matches OpenJarvis pattern
+        backend = voice_session.FasterWhisperBackend(model_size="base", device="cpu", compute_type="float16")
+        with patch.object(voice_session.ctranslate2, "get_supported_compute_types", return_value={"int8", "float32"}):
+            self.assertEqual(backend._resolve_compute_type(), "int8")
+
+        # WakeEnvelopeTracker skips silence & gently scales quiet speech without harsh spikes
+        tracker = voice_session.WakeEnvelopeTracker()
+        self.assertEqual(int(np.mean(tracker.process(np.full(1280, 12, dtype=np.int16)))), 12)
+        scaled = tracker.process(np.full(1280, 300, dtype=np.int16))
+        self.assertGreater(float(np.mean(scaled)), 300.0)
+
+        # 2) Screenshot 23-22-03 fast_reply bug fixes: 'okay...' never hijacks real questions/tasks
+        how_reply = jarvis.fast_reply(jarvis.normalize("Okay, so, how are you doing?"))
+        self.assertIsNotNone(how_reply)
+        self.assertNotEqual(how_reply, "Sounds good.")
+        self.assertIn("smoothly", how_reply.lower())
+
+        doing_reply = jarvis.fast_reply(jarvis.normalize("What are you currently doing now?"))
+        self.assertIsNotNone(doing_reply)
+        self.assertNotIn("desktop companion", doing_reply.lower())
+
+        multi_task = jarvis.fast_reply(
+            jarvis.normalize("Okay Jarvis, so what are you doing right now I asked, and then can you also do some task for me?")
+        )
+        self.assertIsNone(multi_task)
+        self.assertEqual(jarvis.fast_reply("okay"), "Sounds good.")
+        self.assertEqual(jarvis.fast_reply("okay jarvis"), "Sounds good.")
+
+        # 3) Single-breath continuous wake -> command seed_frames preserves initial speech in record_audio
+        speech = (np.full(jarvis.CHUNK, 900, dtype=np.int16)).tobytes()
+        quiet = (np.full(jarvis.CHUNK, 40, dtype=np.int16)).tobytes()
+
+        class _FakeMicSeed:
+            def __init__(self, chunks):
+                self._it = iter(chunks)
+            def get_read_available(self):
+                return 0
+            def read(self, _n, exception_on_overflow=False):
+                return next(self._it)
+
+        arr = jarvis.record_audio(
+            _FakeMicSeed([speech] * 2 + [quiet] * 8),
+            max_seconds=4,
+            silence_seconds=0.35,
+            start_timeout=3.0,
+            return_array=True,
+            pre_roll_ms=240,
+            initial_frames=[speech, speech],
+        )
+        self.assertIsNotNone(arr)
+        self.assertGreaterEqual(len(arr), 4 * jarvis.CHUNK)
 
 
 if __name__ == "__main__":

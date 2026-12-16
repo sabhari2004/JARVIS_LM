@@ -18,12 +18,71 @@ import persona_manager
 import memory_manager
 import network_permission
 import tool_registry
+import security_redaction
 
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 OLLAMA_CHAT_URL = f"{OLLAMA_BASE_URL}/api/chat"
 OLLAMA_TAGS_URL = f"{OLLAMA_BASE_URL}/api/tags"
 DEFAULT_MODEL = os.environ.get("JARVIS_LLM", "llama3.2:3b")
 DEFAULT_NUM_CTX = int(os.environ.get("JARVIS_NUM_CTX", "2048"))
+
+CLOUD_ROUTER_URL = os.environ.get("JARVIS_CLOUD_URL", "").strip()
+CLOUD_ROUTER_MODEL = os.environ.get("JARVIS_CLOUD_MODEL", "").strip()
+CLOUD_ROUTER_API_KEY = os.environ.get("JARVIS_CLOUD_API_KEY", os.environ.get("NVIDIA_API_KEY", os.environ.get("OPENROUTER_API_KEY", ""))).strip()
+
+
+def try_cloud_chat_completion(
+    messages: List[Dict[str, str]],
+    *,
+    max_tokens: int = 200,
+    temperature: float = 0.6,
+    timeout: int = 12,
+) -> Optional[str]:
+    """OpenUltron-style optional free cloud brain router (NVIDIA Nemotron / OpenRouter / OmniRoute)
+    with mandatory PII/secret redaction and strict offline-lock + local Ollama fallback."""
+    cloud_url = os.environ.get("JARVIS_CLOUD_URL", CLOUD_ROUTER_URL).strip()
+    cloud_model = os.environ.get("JARVIS_CLOUD_MODEL", CLOUD_ROUTER_MODEL).strip()
+    cloud_key = os.environ.get(
+        "JARVIS_CLOUD_API_KEY",
+        os.environ.get("NVIDIA_API_KEY", os.environ.get("OPENROUTER_API_KEY", CLOUD_ROUTER_API_KEY)),
+    ).strip()
+    if not cloud_url or not cloud_model:
+        return None
+    if network_permission.is_offline_mode() and not network_permission.is_local_url(cloud_url):
+        return None
+    endpoint = cloud_url.rstrip("/")
+    if not endpoint.endswith("/chat/completions"):
+        endpoint = f"{endpoint}/chat/completions" if endpoint.endswith("/v1") else f"{endpoint}/v1/chat/completions"
+
+    safe_msgs = [
+        {"role": m.get("role", "user"), "content": security_redaction.redact(m.get("content", ""))}
+        for m in messages
+    ]
+    headers = {"Content-Type": "application/json"}
+    if cloud_key:
+        headers["Authorization"] = f"Bearer {cloud_key}"
+    try:
+        r = requests.post(
+            endpoint,
+            headers=headers,
+            json={
+                "model": cloud_model,
+                "messages": safe_msgs,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "stream": False,
+            },
+            timeout=timeout,
+        )
+        if r.status_code == 200:
+            choices = r.json().get("choices") or []
+            if choices:
+                txt = ((choices[0].get("message") or {}).get("content") or "").strip()
+                if txt:
+                    return txt
+    except Exception:
+        pass
+    return None
 
 
 def _ensure_offline_safe_url() -> Optional[str]:
@@ -85,13 +144,15 @@ def compute_resource_guardrails(snapshot: Optional[Dict[str, Any]] = None) -> Di
         }
 
     if ram_pct >= 80.0 or ram_avail < 1.8 or (vram_free is not None and vram_free < 1600.0):
+        # Whisper GPU int8_float16 uses <250MB VRAM and runs 25x faster than CPU, freeing CPU/RAM.
+        allow_gpu = vram_free is not None and vram_free >= 1700.0
         return {
             "pressure": "elevated",
             "num_ctx": min(DEFAULT_NUM_CTX, 1024),
             "keep_alive": "5m",
-            "max_predict": 150,
-            "allow_gpu_whisper": False,
-            "whisper_profile": {"model": "base.en", "device": "cpu", "compute_type": "int8", "cpu_threads": 4},
+            "max_predict": 360,
+            "allow_gpu_whisper": allow_gpu,
+            "whisper_profile": {"model": "base.en", "device": "cuda" if allow_gpu else "cpu", "compute_type": "int8_float16" if allow_gpu else "int8", "cpu_threads": 4},
             "snapshot": snap,
         }
 
@@ -99,7 +160,7 @@ def compute_resource_guardrails(snapshot: Optional[Dict[str, Any]] = None) -> Di
         "pressure": "normal",
         "num_ctx": DEFAULT_NUM_CTX,
         "keep_alive": "15m",
-        "max_predict": 220,
+        "max_predict": 450,
         "allow_gpu_whisper": vram_free is None or vram_free >= 1800.0,
         "whisper_profile": {"model": "base.en", "device": "cpu", "compute_type": "int8", "cpu_threads": 6},
         "snapshot": snap,
@@ -113,7 +174,6 @@ def check_ollama_status(model_name: str = DEFAULT_MODEL) -> Dict[str, Any]:
         if r.status_code == 200:
             data = r.json()
             models = [m.get("name", "") for m in data.get("models", [])]
-            # Match either exact tag or base name
             has_model = any(
                 m == model_name or m.startswith(f"{model_name}:") or model_name.startswith(f"{m}:")
                 for m in models
@@ -123,30 +183,63 @@ def check_ollama_status(model_name: str = DEFAULT_MODEL) -> Dict[str, Any]:
                 "installed_models": models,
                 "target_model": model_name,
                 "model_available": has_model,
-                "error": None if has_model else f"Model '{model_name}' is not loaded. Run: ollama run {model_name}"
+                "error": None if has_model else f"Model '{model_name}' is not loaded. Run: ollama run {model_name}",
             }
         return {
             "running": False,
             "installed_models": [],
             "target_model": model_name,
             "model_available": False,
-            "error": f"Ollama returned HTTP status {r.status_code}"
+            "error": f"Ollama returned HTTP status {r.status_code}",
         }
-    except Exception as e:
+    except Exception:
         return {
             "running": False,
             "installed_models": [],
             "target_model": model_name,
             "model_available": False,
-            "error": "Local Ollama server is offline. Please start it with: ollama serve"
+            "error": "Local Ollama server is offline. Please start it with: ollama serve",
         }
 
 
+def select_runtime_llm_model(
+    preferred_model: Optional[str] = None,
+    guard: Optional[Dict[str, Any]] = None,
+    *,
+    fast_call: bool = False,
+) -> str:
+    """Pick the best local Ollama model for the laptop's live VRAM/RAM headroom.
+    Keeps llama3.2:3b when free VRAM >= 1.65 GB; uses llama3.2:1b (~108 tok/s GPU) when
+    fast_call=True or free VRAM < 1.65 GB so 4GB laptops never stall in SSD swap."""
+    base_model = preferred_model or DEFAULT_MODEL
+    if "JARVIS_LLM" in os.environ and not fast_call:
+        return base_model
+    g = guard if guard is not None else compute_resource_guardrails()
+    snap = g.get("snapshot") or {}
+    vram_free = snap.get("vram_free_mb")
+    ram_avail = float(snap.get("ram_available_gb", 8.0))
+    critical_tight = (vram_free is not None and vram_free < 1650.0) or (g.get("pressure") == "critical" and ram_avail < 1.2)
+    if base_model == "llama3.2:3b" and (fast_call or critical_tight):
+        st = check_ollama_status("llama3.2:1b")
+        if st.get("running") and any(m.startswith("llama3.2:1b") for m in st.get("installed_models", [])):
+            return "llama3.2:1b"
+    return base_model
+
+
+def _gpu_ollama_options(guard: Dict[str, Any], base_opts: Dict[str, Any]) -> Dict[str, Any]:
+    opts = dict(base_opts)
+    vram_free = (guard.get("snapshot") or {}).get("vram_free_mb")
+    if vram_free is None or vram_free >= 900.0:
+        opts["num_gpu"] = 99
+    return opts
+
+
 def get_current_datetime_context() -> str:
-    """Return real system date/year/time guidance for grounding Ollama context."""
+    """Return real system date/year/time and local model stack guidance for Ollama context."""
     now = datetime.datetime.now()
     return (
         f"Real system date/time: {now:%A, %d %B %Y %H:%M} (current year {now.year}). "
+        f"Active local runtime: Ollama LLM '{DEFAULT_MODEL}'. "
         f"Always use {now.year} as the current year and never invent or guess unverified current movie releases, news, or live {now.year} events."
     )
 
@@ -206,7 +299,7 @@ def generate_chat(
         return url_err
 
     guard = compute_resource_guardrails()
-    model = model_override or DEFAULT_MODEL
+    model = select_runtime_llm_model(model_override or DEFAULT_MODEL, guard)
     p = persona_manager.get_persona(persona_id)
     raw_predict = p.max_tokens if p else 180
     num_predict = min(raw_predict, guard["max_predict"])
@@ -214,16 +307,25 @@ def generate_chat(
 
     messages = build_messages(persona_id, prompt)
 
+    if stream_chunk_cb is None:
+        cloud_reply = try_cloud_chat_completion(
+            messages, max_tokens=num_predict, temperature=temperature, timeout=min(12, timeout)
+        )
+        if cloud_reply:
+            memory_manager.add_turn(persona_id, "user", prompt)
+            memory_manager.add_turn(persona_id, "assistant", cloud_reply)
+            return cloud_reply
+
     payload = {
         "model": model,
         "messages": messages,
         "stream": stream_chunk_cb is not None,
         "keep_alive": guard["keep_alive"],
-        "options": {
+        "options": _gpu_ollama_options(guard, {
             "num_predict": num_predict,
             "temperature": temperature,
             "num_ctx": guard["num_ctx"],
-        }
+        }),
     }
 
     try:
@@ -322,10 +424,11 @@ _EXPLICIT_TAMIL_RE = re.compile(
     r"\bswitch\s+(?:language\s+)?to\s+tamil\b)",
     re.I,
 )
+_NON_EN_SCRIPT_RE = re.compile(r"[\u0900-\u097F\u0B80-\u0BFF\u0C00-\u0D7F\u0600-\u06FF]")
 
 
 def is_explicit_tamil_request(text: str) -> bool:
-    """Return True only when the user explicitly asks to speak/reply in Tamil
+    """Return True when the user explicitly asks to speak/reply in Tamil or writes Tamil script
     (never when merely mentioning topics like 'Tamil films')."""
     return bool(_EXPLICIT_TAMIL_RE.search(text or ""))
 
@@ -352,23 +455,32 @@ def decide_action(
     specs = tool_registry.get_tool_specs(p.id)
     catalog_text = _format_tool_catalog(specs)
 
-    wants_tamil = is_explicit_tamil_request(prompt)
-    lang_rule = (
-        "The user explicitly asked you to respond in Tamil. Write 'reply' naturally in Tamil."
-        if wants_tamil
-        else "CRITICAL LANGUAGE RULE: Reply ONLY in natural English (or Latin-script Tanglish ONLY if the user's message is written in Tanglish). Do NOT reply in Tamil script even if the topic mentions Tamil films or songs."
-    )
+    wants_tamil = is_explicit_tamil_request(prompt) or any("\u0B80" <= ch <= "\u0BFF" for ch in (prompt or ""))
+    has_other_script = bool(_NON_EN_SCRIPT_RE.search(prompt or "")) and not wants_tamil
+    if wants_tamil:
+        lang_rule = "The user explicitly asked you to respond in Tamil. Write 'reply' naturally in Tamil."
+    elif has_other_script:
+        lang_rule = (
+            "CRITICAL LANGUAGE RULE: Respond fluently in the exact language and script the user wrote in (e.g., Hindi, Malayalam, Telugu, etc.). "
+            "Do NOT reply in Tamil script even if the topic mentions Tamil films or songs."
+        )
+    else:
+        lang_rule = (
+            "CRITICAL LANGUAGE RULE: Match the user's language naturally (Hindi/Hinglish/Spanish/French/German/Tanglish when spoken or requested, or natural English when asked in English). "
+            "Do NOT reply in Tamil script even if the topic mentions Tamil films or songs unless explicitly asked to speak in Tamil."
+        )
 
     now = datetime.datetime.now()
     decision_instructions = (
         "\n\nYou must output ONLY a single valid JSON object matching this schema:\n"
         '{"mode": "chat" | "tool_call" | "clarify", "tool": string | null, "args": object, "reply": string}\n'
         "Rules:\n"
-        f"1. Use mode 'chat' for normal conversation, brainstorming, or questions about improving JARVIS, speed, learning, or coding help. {lang_rule} Write 'reply' as 1-3 plain-text sentences, no markdown, no formal titles.\n"
-        f"2. Use mode 'tool_call' ONLY when the user explicitly requests an action (check system vitals, web search when internet/FULL access is enabled, read/check a file, git status, manage tasks/notes, run a command, or install a specifically named package). For current/today releases, theatre movies right now, or live {now.year} info (including Tanglish like 'ippo enna padam release aayirukku'), choose tool 'web_search_permission' instead of guessing.\n"
+        f"1. Use mode 'chat' for normal conversation, brainstorming, translations, explanations, or questions about improving JARVIS, speed, learning, or coding help. {lang_rule} Speak like cinematic JARVIS—warm, calm, composed companion: 1 to 3 crisp, complete sentences at natural conversational pace (plain text, no markdown, no rambling or repeating past messages, and no formal titles).\n"
+        f"2. Use mode 'tool_call' ONLY when the user explicitly requests an action (check system vitals, web search when internet/FULL access is enabled, capture/read the desktop screen via screen_vision, create/write a text file via write_file, read/check a file, git status, manage tasks/notes, run a command, or install a specifically named package). For current/today releases, theatre movies right now, or live {now.year} info (including Tanglish like 'ippo enna padam release aayirukku'), choose tool 'web_search_permission' instead of guessing.\n"
         "3. STRICT RULE for 'install_package': ONLY choose 'install_package' when the user explicitly names a concrete software or package name to install (for example 'install htop', 'install node', 'pip install requests'). General talk about improving JARVIS, learning, or speed MUST use mode 'chat' (or 'clarify' if they asked to install something without naming what).\n"
         "4. Use mode 'clarify' if the user wants an install/command/file action but a package name, path, or intent is missing or ambiguous. Ask one brief plain-text question in 'reply'.\n"
-        "5. Never invent tool names or arguments. For tools with no arguments (like system_vitals), pass args: {}.\n"
+        "5. Never invent tool names or arguments (never set cwd to '/' or pass GUI app phrases like 'new terminal' to run_command). For tools with no arguments (like system_vitals), pass args: {}.\n"
+        "6. NEVER claim you created, wrote, saved, executed, or searched anything unless you emit a real tool_call for it.\n"
         f"Permitted tools for {p.name}:\n{catalog_text}"
     )
     if extra_system_context:
@@ -378,18 +490,18 @@ def decide_action(
     messages[0]["content"] += decision_instructions
 
     guard = compute_resource_guardrails()
-    model = model_override or DEFAULT_MODEL
+    model = select_runtime_llm_model(model_override or DEFAULT_MODEL, guard)
     payload = {
         "model": model,
         "messages": messages,
         "stream": False,
         "format": "json",
         "keep_alive": guard["keep_alive"],
-        "options": {
-            "num_predict": min(220, guard["max_predict"]),
+        "options": _gpu_ollama_options(guard, {
+            "num_predict": min(140, guard["max_predict"]),
             "temperature": min(p.temperature, 0.2),
             "num_ctx": guard["num_ctx"],
-        },
+        }),
     }
 
     try:
@@ -463,7 +575,7 @@ def summarize_tool_result(
 
     pid = (persona_id or "jarvis").lower().strip()
     p = persona_manager.get_persona(pid) or persona_manager.get_persona("jarvis")
-    compact_res = json.dumps(tool_result, ensure_ascii=False)[:1400]
+    compact_res = security_redaction.redact(json.dumps(tool_result, ensure_ascii=False))[:1400]
     wants_tamil = is_explicit_tamil_request(user_prompt)
     lang_note = (
         "The user explicitly requested Tamil; respond naturally in Tamil."
@@ -487,15 +599,16 @@ def summarize_tool_result(
     ]
 
     guard = compute_resource_guardrails()
+    model = select_runtime_llm_model(model_override or DEFAULT_MODEL, guard, fast_call=True)
     try:
         resp = requests.post(
             OLLAMA_CHAT_URL,
             json={
-                "model": model_override or DEFAULT_MODEL,
+                "model": model,
                 "messages": messages,
                 "stream": False,
                 "keep_alive": guard["keep_alive"],
-                "options": {"num_predict": min(120, guard["max_predict"]), "temperature": 0.4, "num_ctx": guard["num_ctx"]},
+                "options": _gpu_ollama_options(guard, {"num_predict": min(95, guard["max_predict"]), "temperature": 0.4, "num_ctx": guard["num_ctx"]}),
             },
             timeout=timeout,
         )

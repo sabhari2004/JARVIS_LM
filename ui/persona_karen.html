@@ -534,6 +534,8 @@
         } else if (toolName === 'git_status') {
             const statusSummary = `Branch: ${result.branch} (Clean: ${result.clean})\nLast Commit: ${result.last_commit}`;
             appendDiagMsg('assistant', statusSummary);
+        } else if (toolName === 'system_diagnostic') {
+            appendDiagMsg('assistant', result.message || JSON.stringify(result));
         } else if (toolName === 'read_code_file') {
             if (result.lines) {
                 document.getElementById('code-box').innerHTML = `<pre>${result.lines.join('')}</pre>`;

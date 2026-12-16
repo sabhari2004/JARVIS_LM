@@ -108,7 +108,7 @@ class TestOfflinePermission(unittest.TestCase):
         def _ask():
             res[0] = jarvis.ask_command_permission(fake_win, "CONFIRM COMMAND?", "Check", initial_command="git commit -m test", timeout=3.0)
 
-        with patch("jarvis.speak"), patch("jarvis.ui_eval"), patch("jarvis.ui_status"):
+        with patch("jarvis.access_level", return_value="FILES"), patch("jarvis.speak"), patch("jarvis.ui_eval"), patch("jarvis.ui_status"):
             t = threading.Thread(target=_ask)
             t.start()
             time.sleep(0.1)
