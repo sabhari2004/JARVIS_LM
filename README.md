@@ -18,21 +18,11 @@ JARVIS combines locally run language and speech models with a desktop HUD, confi
 
 Core model inference and speech synthesis run locally. Features such as web search require network access and explicit permission; the project is not fully network-independent when those features are used.
 
-## Recent updates
+## Version control and release history
 
-### December 17, 2026
+The project is maintained with Git; the `main` branch is the current development branch. The repository does not yet have formal version tags or published GitHub Releases. To avoid assigning version numbers retroactively, the [changelog](CHANGELOG.md) records notable feature milestones by their original dates and Git commit IDs. These milestones are commit-based snapshots, not official software releases.
 
-- Added daily chat sessions, chat-history switching and export, and commands for creating or clearing chats.
-- Redesigned the HUD layout and added Compact and Quiet controls plus Coder, Study, and Fast modes.
-- Improved screenshot-related flows, voice diagnostics, speech-recognition filtering, and response completeness.
-
-### December 16, 2026
-
-- Improved multilingual voice routing, local neural speech output, playback fallback, and interruption behavior.
-- Hardened speech recognition and live desktop-context answers; added the Skydive desktop interaction and guidance engine.
-- Improved model resource guardrails, memory sanitization, and persona response-language handling.
-
-For the detailed architecture and development history, see [PROJECT_DOCUMENTATION.md](PROJECT_DOCUMENTATION.md). These notes summarize recent development commits; they are not formal release notes.
+See the [complete Git commit history](https://github.com/sabhari2004/JARVIS_LM/commits/main) for individual changes. For the detailed architecture and project goals, see [PROJECT_DOCUMENTATION.md](PROJECT_DOCUMENTATION.md).
 
 ## Personas and modes
 
