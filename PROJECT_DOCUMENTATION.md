@@ -1,8 +1,8 @@
 # JARVIS — Multi-Persona Offline Linux Desktop AI Companion
 
 **Repository Path:** `/home/sabhari/JARVIS`  
-**Last Updated:** 2026-11-27  
-**Verification Status:** 57/57 automated unit tests passing (`venv/bin/python -m unittest discover -s tests -v`)
+**Last Updated:** 2026-12-17  
+**Verification Status:** 97/97 automated unit tests passing (`venv/bin/python -m unittest discover -s tests -v`)
 
 ---
 
@@ -14,8 +14,10 @@ Unlike cloud-only assistants, JARVIS runs its core intelligence stack locally:
 - **Wake Word:** `openwakeword` (`hey_jarvis` pre-trained model)
 - **Speech-to-Text (STT):** `faster-whisper` (`small`, `int8`, multilingual auto-detection for English, Tamil, and Tanglish)
 - **LLM Reasoning & Tool Orchestration:** Local `Ollama` (`http://localhost:11434`, defaulting to `llama3.2:3b`, with structured JSON action selection and streaming chat)
-- **Text-to-Speech (TTS):** Local `Piper` ONNX neural voices (`en_US-libritts_r-medium.onnx`, `en_US-joe-medium.onnx`, `en_US-kusal-medium.onnx`, `en_US-lessac-low.onnx`, `en_US-ryan-low.onnx`), with sentence-by-sentence streaming playback, barge-in interruption, and `espeak-ng` fallback only when Piper or a voice model is unavailable
+- **Text-to-Speech (TTS):** Local `Piper` ONNX neural voices (`en_US-ryan-low.onnx` as the default deep, measured JARVIS profile, plus `en_US-libritts_r-medium.onnx`, `en_US-joe-medium.onnx`, `en_US-kusal-medium.onnx`, and `en_US-lessac-low.onnx`), with sentence-by-sentence streaming playback, barge-in interruption, and visible playback failure status
 - **Multi-Persona Architecture:** Four distinct personas—**JARVIS** (primary assistant), **FRIDAY** (productivity & tasks), **KAREN** (code analysis & syntax/git diagnostics), and **EDITH** (tactical security & hardware telemetry)—each with isolated SQLite conversation turns, private facts, dedicated UI HUD templates (`ui/persona_*.html`), and strict tool allowlists.
+
+Speech generation uses installed local Piper ONNX or local eSpeak voices; replies do not use Google Translate TTS or another hosted speech service. Selecting an uninstalled voice no longer downloads it automatically. The explicit `download voice <name>` command remains an optional model-install action; once installed, the voice runs locally. Web search and other permissioned network tools are separate from local model inference.
 
 ---
 
@@ -29,7 +31,7 @@ Unlike cloud-only assistants, JARVIS runs its core intelligence stack locally:
 | Local Ollama Engine & Guardrails | [`ollama_service.py`](file:///home/sabhari/JARVIS/ollama_service.py) | `build_messages()`, structured `decide_action()`, `generate_chat()`, `summarize_tool_result()`, real system date/year injection, non-local URL blocking, and `psutil` + `nvidia-smi` RAM/VRAM guardrails |
 | Role-Based Tool Registry | [`tool_registry.py`](file:///home/sabhari/JARVIS/tool_registry.py) | Strict tool permission & argument validation, command risk classification (`blocked` / `system_risky` / `user_mutating` / `read_only`), package alias mapping, site alias resolution (`SITE_ALIASES`), and web search |
 | Offline-First Network Security | [`network_permission.py`](file:///home/sabhari/JARVIS/network_permission.py) | Default-offline lock (`_offline_lock = True`), per-host/action session approvals ("Allow for Session"), local loopback verification, and security audit logging |
-| Offline Neural Speech Engine | [`voice_manager.py`](file:///home/sabhari/JARVIS/voice_manager.py) | Medium-over-low Piper `.onnx` resolution, prosody tuning (`--length_scale`, `--noise_scale`, `--noise_w`, `--sentence_silence`), `SpeechStreamer` queue + barge-in, Tamil script detection & `JARVIS_TAMIL_SPEECH` toggle |
+| Offline Neural Speech Engine | [`voice_manager.py`](file:///home/sabhari/JARVIS/voice_manager.py) | Local Piper `.onnx` and eSpeak fallback, Ryan as the default deep JARVIS voice profile, prosody tuning (`--length_scale`, `--noise_scale`, `--noise_w`, `--sentence_silence`), `SpeechStreamer` queue + barge-in, Tamil script detection & `JARVIS_TAMIL_SPEECH` toggle; no hosted TTS requests |
 | Launcher Script | [`run_jarvis.sh`](file:///home/sabhari/JARVIS/run_jarvis.sh) | Activates virtual environment, wires CUDA 12 libraries if present, checks Ollama status, and launches `jarvis.py` |
 | Automated Test Suite | [`tests/`](file:///home/sabhari/JARVIS/tests) | Unit tests for isolation ([`test_isolation.py`](file:///home/sabhari/JARVIS/tests/test_isolation.py)), permissions ([`test_offline_permission.py`](file:///home/sabhari/JARVIS/tests/test_offline_permission.py)), tools/Ollama ([`test_tools.py`](file:///home/sabhari/JARVIS/tests/test_tools.py)), and voice/capture/media ([`test_voices.py`](file:///home/sabhari/JARVIS/tests/test_voices.py)) |
 
@@ -109,6 +111,15 @@ Based on the platform design and iterative hardening work, JARVIS is built aroun
 8. **Project Documentation (`PROJECT_DOCUMENTATION.md`):**
    - Documented system scope, architecture, objectives, feature roadmap goals, and full commit-to-working-tree timeline.
 
+### Phase 5 — Compact HUD, Daily Chat Sessions, New Modes & Screenshot Fixes (Dec 17, 2026)
+1. **Daily Chat History, Clean Reset & Export:**
+   - Added one-time legacy chat reset (`daily_chat_reset_v1`), `chat_sessions` per-day storage (`YYYY-MM-DD`), automatic continuation of today's active chat on startup, `"create new chat"` / `"clear chat history"` commands, day-chip switcher in the `#log-drawer`, and real `.txt` chat export to `~/Documents` (`export_chat_to_document()`).
+2. **Compact HUD & New Modes:**
+   - Redesigned `HTML_GUI` with a non-overlapping flex `#hud-header`, collapsible `#modes-drawer` and `#log-drawer`, flex `#bottom-dock` (fixing subtitle clipping), and `COMPACT` layout mode (`body.compact-hud`).
+   - Added `coder`, `study`, and `fast` conversation modes plus `QUIET` mode (text-only replies without TTS output).
+3. **Screenshot Bug & Voice/LLM Reliability Fixes:**
+   - Added Unicode repetition hallucination filtering and English fallback on unexpected/low-confidence Whisper language guesses; prevented diagnostic voice mentions from hijacking `handle_voice_command()`; prevented truncated mid-sentence replies across `decide_action()` and `chat_streaming()`; added `handle_audio_diagnostic()`; and kept `type ... search in browser` routing to live web search.
+
 ---
 
 ## 6. Quick Start & Verification
@@ -117,6 +128,6 @@ Based on the platform design and iterative hardening work, JARVIS is built aroun
 # Run JARVIS desktop assistant
 ./run_jarvis.sh
 
-# Run full unit test suite (57 tests)
+# Run full unit test suite (97 tests)
 venv/bin/python -m unittest discover -s tests -v
 ```

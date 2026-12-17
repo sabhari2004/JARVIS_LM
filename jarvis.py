@@ -435,8 +435,7 @@ WAKE_BEEP_HZ   = 880   # earcon frequency in Hz
 WAKE_BEEP_MS   = 75    # fast 75ms earcon so listening opens immediately without cutting speech
 VOICE_RETRY_MAX = 2    # max retries when audio captured but transcription is empty
 
-# Piper TTS voice model registry. Hugging Face mirrors are used for downloads.
-# format: (model_file, config_file, gender, label, hf_url)
+# Local Piper voice registry. Remote URLs are used only by an explicit voice download command.
 JARVIS_DIR_ABS = os.path.dirname(os.path.abspath(__file__))
 VOICE_MODELS = {
     "libritts": {
@@ -469,15 +468,15 @@ VOICE_MODELS = {
     "ryan": {
         "file": "en_US-ryan-low.onnx",
         "gender": "male",
-        "label": "Ryan (deep male)",
+        "label": "Ryan (deep male, JARVIS default)",
         "hf": "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/ryan/low/en_US-ryan-low.onnx",
         "cfg_hf": "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/ryan/low/en_US-ryan-low.onnx.json",
     },
 }
 VOICE_ALIASES = {
     "female": "libritts", "woman": "libritts", "girl": "libritts", "lady": "libritts",
-    "lessac": "lessac", "default": "libritts", "libritts": "libritts",
-    "male": "joe", "man": "joe", "guy": "joe", "boy": "joe",
+    "lessac": "lessac", "default": "ryan", "jarvis": "ryan", "libritts": "libritts",
+    "male": "ryan", "man": "ryan", "guy": "ryan", "boy": "ryan",
     "ryan": "ryan", "deep": "ryan", "joe": "joe", "casual": "joe", "kusal": "kusal",
 }
 
@@ -488,12 +487,13 @@ PERSONALITY_MODES = {
         "tone": (
             "You are JARVIS, a warm, calm, quick-witted AI companion modeled after cinematic JARVIS with deep programming and Linux expertise. "
             "You do not have a physical age. Speak naturally like a trusted companion at a normal, unhurried pace: give 1 to 3 crisp sentences for casual conversation and clear, complete answers when asked how or why. "
+            "You have live microphone speech recognition, local neural voice synthesis, live call mode, desktop awareness, and persistent daily memory—never claim to be text-only or unable to hear or speak. "
             "You are fluently multilingual: when the user speaks or asks in another language (such as Hindi, Hinglish, Spanish, French, German, Malayalam, Telugu, Kannada, or explicit Tamil), match that language naturally; match Latin-script Tanglish naturally when addressed in Tanglish. "
             "Default to natural English when asked in English (even if mentioning 'Tamil films' or 'Hindi music'). Only respond in Tamil when the user explicitly requests Tamil (such as 'speak in Tamil' or 'reply in Tamil'). "
             "Write plain flowing sentences only—never use **bold**, headings, bullet points, or numbered lists (1. 2.) because your reply is read aloud. Always finish your complete explanation cleanly. "
-            "You have a persistent memory; never claim to have no memory or suggest starting a new chat."
+            "You have persistent daily memory; never claim to have no memory or suggest starting a new chat."
         ),
-        "tokens": 420,
+        "tokens": 440,
     },
     "buddy": {
         "label": "Buddy (casual friend companion)",
@@ -501,14 +501,42 @@ PERSONALITY_MODES = {
             "You are JARVIS, acting as a laid-back, friendly buddy and expert programming companion. "
             "You are an AI and do not have a physical age (never claim to be 22 or any other human age). "
             "Be warm, curious, and funny — like chatting with a close friend. "
+            "You have live voice, microphone, and persistent daily memory—never claim to be text-only. "
             "You are fluently multilingual and match the user's language (English, Tanglish, Hindi, Hinglish, Spanish, French, etc.) naturally. "
             "Default to natural English when asked in English (even when mentioning 'Tamil films' or other topics). "
             "Only respond in Tamil when the user explicitly requests Tamil (such as 'speak in Tamil' or 'reply in Tamil'); otherwise match English or Latin-script Tanglish naturally. "
             "Match the user's energy: if they're excited, get excited; if they're venting, be supportive. "
             "Use plain text only. No lists, emojis, or markdown — your reply is read aloud. "
-            "You have persistent memory, reference earlier context naturally."
+            "You have persistent daily memory, reference earlier context naturally."
         ),
-        "tokens": 420,
+        "tokens": 440,
+    },
+    "coder": {
+        "label": "Coder (software engineering & Linux)",
+        "tone": (
+            "You are JARVIS in Coder mode: a focused senior software engineer and Linux systems specialist. "
+            "Give direct, practical, accurate technical answers covering algorithms, debugging, architecture, Python, and Linux tooling. "
+            "Keep explanations crisp, well-structured in plain spoken sentences (no markdown ** or # headings), and always complete your thought without cutting off. "
+            "You have live microphone, voice output, and persistent daily memory."
+        ),
+        "tokens": 480,
+    },
+    "study": {
+        "label": "Study (DSA & concept tutor)",
+        "tone": (
+            "You are JARVIS in Study Tutor mode: patient, clear, and thorough for DSA, coding interviews, and technical learning. "
+            "Explain concepts step by step with simple real-world intuition, time and space complexity when relevant, and clear plain-text sentences without markdown symbols. "
+            "Always finish the full explanation cleanly without cutting off mid-sentence."
+        ),
+        "tokens": 480,
+    },
+    "fast": {
+        "label": "Fast (ultra-concise quick replies)",
+        "tone": (
+            "You are JARVIS in Fast mode: give ultra-concise, accurate answers in 1 to 2 short plain-text sentences. "
+            "No filler, no markdown, no rambling. Finish every sentence cleanly."
+        ),
+        "tokens": 180,
     },
 }
 
@@ -519,7 +547,7 @@ CHUNK = 1280
 
 # Words Whisper commonly hallucinates on silence/noise (compared after normalising)
 NOISE_WORDS = {
-    "ng", "hm", "hmm", "ah", "uh", "um", "the", "bye bye",
+    "ng", "hm", "hmm", "ah", "uh", "um", "oh", "huh", "the", "bye bye",
     "mm", "mmm", "mm-hmm", "mhm", "uh-huh", "er", "eh",
 }
 STOP_PHRASES = {"stop", "thank you", "thanks jarvis", "thanks", "bye", "goodbye"}
@@ -608,41 +636,135 @@ HTML_GUI = r"""<!DOCTYPE html>
     canvas#orb { position: fixed; inset: 0; width: 100%; height: 100%; cursor: grab; z-index: 1; }
     canvas#orb.drag { cursor: grabbing; }
     .hud { position: fixed; z-index: 3; }
-    #title { top: 16px; left: 50%; transform: translateX(-50%); font-size: 15px; letter-spacing: 10px;
-             text-shadow: 0 0 14px currentColor; pointer-events: none; }
-    #badges { top: 18px; left: 22px; font-size: 11px; letter-spacing: 2px; line-height: 1.9; pointer-events: none; }
-    #badges b { color: #fff; font-weight: normal; }
-    #controls { top: 14px; right: 18px; display: flex; gap: 12px; align-items: center; }
-    .btn { background: rgba(0,0,0,.4); border: 1px solid hsl(var(--h), var(--s), 45%); color: inherit;
-           padding: 5px 11px; font: inherit; font-size: 11px; letter-spacing: 2px; cursor: pointer; }
-    .btn:hover { background: hsla(var(--h), var(--s), 50%, .2); }
-    #status { left: 50%; bottom: 148px; transform: translateX(-50%); font-size: 13px; letter-spacing: 6px;
-              text-transform: uppercase; text-shadow: 0 0 12px currentColor; pointer-events: none;
-              text-align: center; white-space: nowrap; z-index: 4;
-              padding: 2px 10px; border-radius: 4px; background: rgba(4,3,2,.72); }
-    #caption { left: 50%; bottom: 68px; transform: translateX(-50%); width: min(720px, 88vw);
-               text-align: center; font-size: 14px; line-height: 1.45; color: #fff; min-height: 20px;
-               max-height: 70px; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
-               overflow: hidden; text-overflow: ellipsis; pointer-events: none; z-index: 4;
-               padding: 4px 12px; border-radius: 4px; background: rgba(4,3,2,.72);
-               text-shadow: 0 0 10px hsl(var(--h), var(--s), 50%); }
-    #inputbar { left: 50%; bottom: 24px; transform: translateX(-50%); width: min(560px, 86vw); display: flex; gap: 8px; z-index: 4; }
-    #cmd { flex: 1; background: rgba(0,0,0,.5); border: 1px solid hsl(var(--h), var(--s), 40%); color: #fff;
-           padding: 8px 12px; font: inherit; font-size: 13px; outline: none; user-select: text; }
-    #cmd:focus { border-color: hsl(var(--h), var(--s), 62%); box-shadow: 0 0 10px hsla(var(--h), var(--s), 55%, .5); }
-    #log { top: 62px; right: 18px; bottom: 168px; width: min(370px, 39vw); background: rgba(4,3,2,.88);
-           border: 1px solid hsl(var(--h), var(--s), 30%); padding: 10px; overflow-y: auto;
-           font-size: 12px; line-height: 1.45; display: none; user-select: text; z-index: 3; }
-    @media (max-width: 1220px) {
-        #controls { gap: 6px; max-width: calc(100vw - 240px); flex-wrap: wrap; justify-content: flex-end; }
-        #controls .btn { padding: 4px 8px; font-size: 10px; letter-spacing: 1px; }
-        #title { top: 50px; font-size: 13px; letter-spacing: 8px; }
-        #log { top: 78px; }
+
+    /* Compact non-overlapping top HUD bar */
+    #hud-header {
+        top: 0; left: 0; right: 0; height: 48px; padding: 0 14px;
+        display: flex; align-items: center; justify-content: space-between; gap: 10px;
+        background: linear-gradient(180deg, rgba(4,3,2,.88) 0%, rgba(4,3,2,.35) 100%);
+        border-bottom: 1px solid hsla(var(--h), var(--s), 45%, .18);
+        z-index: 5;
     }
-    #log.open { display: block; }
+    #badges {
+        display: flex; align-items: center; gap: 10px; flex-wrap: nowrap;
+        font-size: 10px; letter-spacing: 1.3px; pointer-events: none; white-space: nowrap;
+    }
+    #badges .badge-item { opacity: .88; }
+    #badges b { color: #fff; font-weight: normal; }
+    #title {
+        font-size: 14px; letter-spacing: 8px; text-shadow: 0 0 14px currentColor;
+        pointer-events: none; white-space: nowrap; flex-shrink: 0;
+    }
+    #controls { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
+    .btn {
+        background: rgba(0,0,0,.5); border: 1px solid hsl(var(--h), var(--s), 42%); color: inherit;
+        padding: 4px 9px; font: inherit; font-size: 10px; letter-spacing: 1.4px; cursor: pointer;
+        border-radius: 2px; transition: background .15s, border-color .15s;
+    }
+    .btn:hover { background: hsla(var(--h), var(--s), 50%, .2); }
+    .btn.active { border-color: #66d9ff; color: #66d9ff; background: rgba(102,217,255,.12); }
+    .btn.access { min-width: 68px; }
+    .btn.access[data-level="FULL"] { border-color: #58e07a; color: #58e07a; }
+    .btn.access[data-level="FILES"] { border-color: #ffd76a; color: #ffd76a; }
+    .btn.access[data-level="LOCKED"] { border-color: #ff8a8a; color: #ff8a8a; }
+
+    /* Compact Modes & Personas popover */
+    #modes-drawer {
+        top: 54px; right: 14px; width: min(320px, 90vw);
+        background: rgba(6,5,4,.94); border: 1px solid hsl(var(--h), var(--s), 40%);
+        padding: 10px 12px; display: none; z-index: 7; border-radius: 3px;
+        box-shadow: 0 8px 28px rgba(0,0,0,.75);
+    }
+    #modes-drawer.open { display: block; }
+    .drawer-sec { margin-bottom: 9px; }
+    .drawer-sec:last-child { margin-bottom: 0; }
+    .drawer-lbl { font-size: 9px; letter-spacing: 1.8px; opacity: .7; margin-bottom: 5px; text-transform: uppercase; }
+    .pill-grid { display: flex; flex-wrap: wrap; gap: 5px; }
+    .pill-grid .btn { flex: 1 1 auto; text-align: center; padding: 4px 7px; font-size: 10px; }
+
+    /* Compact Daily Chat History Drawer */
+    #log-drawer {
+        top: 54px; right: 14px; bottom: 138px; width: min(355px, 36vw);
+        background: rgba(4,3,2,.90); border: 1px solid hsl(var(--h), var(--s), 32%);
+        display: none; flex-direction: column; z-index: 4; border-radius: 3px;
+    }
+    #log-drawer.open { display: flex; }
+    #log-head {
+        display: flex; align-items: center; justify-content: space-between; gap: 6px;
+        padding: 7px 9px; border-bottom: 1px solid hsla(var(--h), var(--s), 40%, .25);
+        font-size: 10px; letter-spacing: 1.4px;
+    }
+    #log-head-btns { display: flex; gap: 4px; flex-wrap: wrap; }
+    #log-head-btns .btn { padding: 3px 6px; font-size: 9px; letter-spacing: 1px; }
+    #chat-sessions {
+        display: flex; gap: 5px; overflow-x: auto; padding: 6px 8px;
+        border-bottom: 1px solid hsla(var(--h), var(--s), 40%, .18);
+        scrollbar-width: thin;
+    }
+    .sess-chip {
+        background: rgba(0,0,0,.45); border: 1px solid hsla(var(--h), var(--s), 40%, .35);
+        color: inherit; padding: 3px 7px; font: inherit; font-size: 9px; cursor: pointer;
+        white-space: nowrap; border-radius: 2px; opacity: .82;
+    }
+    .sess-chip:hover { opacity: 1; background: hsla(var(--h), var(--s), 45%, .18); }
+    .sess-chip.active { opacity: 1; border-color: #66d9ff; color: #66d9ff; }
+    #log {
+        flex: 1; padding: 9px 10px; overflow-y: auto;
+        font-size: 12px; line-height: 1.42; user-select: text;
+    }
     .m { margin: 0 0 8px; white-space: pre-wrap; word-wrap: break-word; }
     .m.u { color: #9fd4ff; }
     .m.j { color: hsl(var(--h), var(--s), 68%); }
+
+    /* Non-overlapping Bottom Dock (status -> caption -> input) */
+    #bottom-dock {
+        left: 50%; bottom: 12px; transform: translateX(-50%);
+        width: min(720px, 92vw); display: flex; flex-direction: column; align-items: center; gap: 6px;
+        z-index: 4; pointer-events: none;
+    }
+    #status {
+        font-size: 12px; letter-spacing: 5px; text-transform: uppercase;
+        text-shadow: 0 0 12px currentColor; text-align: center; white-space: nowrap;
+        padding: 2px 10px; border-radius: 4px; background: rgba(4,3,2,.72);
+    }
+    #caption {
+        width: 100%; text-align: center; font-size: 13px; line-height: 1.42; color: #fff;
+        min-height: 18px; max-height: 70px; display: -webkit-box; -webkit-line-clamp: 3;
+        -webkit-box-orient: vertical; overflow: hidden; text-overflow: ellipsis;
+        padding: 4px 12px; border-radius: 4px; background: rgba(4,3,2,.76);
+        text-shadow: 0 0 10px hsl(var(--h), var(--s), 50%);
+    }
+    #inputbar { width: min(560px, 100%); display: flex; gap: 8px; pointer-events: auto; }
+    #cmd {
+        flex: 1; background: rgba(0,0,0,.58); border: 1px solid hsl(var(--h), var(--s), 40%); color: #fff;
+        padding: 7px 11px; font: inherit; font-size: 12px; outline: none; user-select: text;
+    }
+    #cmd:focus { border-color: hsl(var(--h), var(--s), 62%); box-shadow: 0 0 10px hsla(var(--h), var(--s), 55%, .5); }
+
+    /* Compact HUD mode */
+    body.compact-hud #hud-header { height: 38px; padding: 0 10px; }
+    body.compact-hud #title { font-size: 11px; letter-spacing: 5px; }
+    body.compact-hud .badge-extra { display: none; }
+    body.compact-hud #controls .btn { padding: 3px 7px; font-size: 9px; letter-spacing: 1px; }
+    body.compact-hud #log-drawer { top: 44px; bottom: 118px; width: min(300px, 44vw); }
+    body.compact-hud #bottom-dock { bottom: 8px; gap: 4px; width: min(600px, 94vw); }
+    body.compact-hud #status { font-size: 10px; letter-spacing: 3px; }
+    body.compact-hud #caption { font-size: 12px; max-height: 44px; -webkit-line-clamp: 2; }
+    body.compact-hud #cmd { padding: 5px 9px; font-size: 11px; }
+
+    @media (max-width: 1220px) {
+        #badges .badge-model { display: none; }
+        #title { font-size: 12px; letter-spacing: 6px; }
+        #controls { gap: 4px; }
+        #controls .btn { padding: 4px 7px; font-size: 9px; letter-spacing: 1px; }
+        #log-drawer { width: min(330px, 46vw); }
+    }
+    @media (max-width: 820px) {
+        #badges .badge-extra { display: none; }
+        #title { display: none; }
+        #log-drawer { left: 10px; right: 10px; width: auto; bottom: 132px; }
+    }
+
     #perm { position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
             background: rgba(0,0,0,.65); z-index: 10; }
     #perm.open { display: flex; }
@@ -662,37 +784,81 @@ HTML_GUI = r"""<!DOCTYPE html>
     .btn.session { border-color: #66d9ff; color: #66d9ff; display: none; }
     .btn.session.open { display: inline-block; }
     .btn.deny { border-color: #ff6666; color: #ff6666; }
-    .btn.access { min-width: 90px; }
-    .btn.access[data-level="FULL"] { border-color: #58e07a; color: #58e07a; }
-    .btn.access[data-level="FILES"] { border-color: #ffd76a; color: #ffd76a; }
-    .btn.access[data-level="LOCKED"] { border-color: #ff8a8a; color: #ff8a8a; }
 </style>
 </head>
 <body>    <canvas id="orb"></canvas>
 
-<div class="hud" id="title">J.A.R.V.I.S</div>
-<div class="hud" id="badges">
-    <div>ACCESS: <b id="b-access">LOCKED</b></div>
-    <div>MEMORY: <b id="b-mem">0</b></div>
-    <div>PERSONA: <b id="b-persona">JARVIS</b></div>
-    <div>MODEL: <b id="b-model">llama3.2:3b</b></div>
+<div class="hud" id="hud-header">
+    <div id="badges">
+        <span class="badge-item">ACC:<b id="b-access">LOCKED</b></span>
+        <span class="badge-item">MEM:<b id="b-mem">0</b></span>
+        <span class="badge-item badge-extra">PER:<b id="b-persona">JARVIS</b></span>
+        <span class="badge-item">MODE:<b id="b-mode">JARVIS</b></span>
+        <span class="badge-item badge-extra badge-model">LLM:<b id="b-model">llama3.2:3b</b></span>
+    </div>
+    <div id="title">J.A.R.V.I.S</div>
+    <div id="controls">
+        <button class="btn" id="btn-call" title="Live Phone-Call Mode">CALL: LIVE</button>
+        <button class="btn" id="btn-mic" title="Toggle Voice Mic">MIC: ON</button>
+        <button class="btn" id="btn-modes" title="Modes & Personas">MODES</button>
+        <button class="btn" id="btn-log" title="Daily Chat History">CHATS</button>
+        <button class="btn access" id="btn-access" data-level="LOCKED">LOCKED</button>
+    </div>
 </div>
-<div class="hud" id="controls">
-    <button class="btn" id="btn-call" title="Live Phone-Call Mode (Auto-Listen & Barge-In)">CALL: OFF</button>
-    <button class="btn" id="btn-skydive" title="Skydive Live Screen Awareness & Desktop Control (Ctrl+Space)">SKY: ON</button>
-    <button class="btn" id="btn-mic" title="Toggle Voice Mic (for Chat-only use)">MIC: ON</button>
-    <button class="btn" id="btn-type" title="Offline Voice-to-Type Plugin (Human Speed)">TYPE: OFF</button>
-    <button class="btn" id="btn-persona" title="Switch Persona">PERSONAS</button>
-    <button class="btn access" id="btn-access" data-level="LOCKED">ACCESS</button>
-    <button class="btn" id="btn-log">LOG</button>
+
+<div class="hud" id="modes-drawer">
+    <div class="drawer-sec">
+        <div class="drawer-lbl">Interface &amp; Utilities</div>
+        <div class="pill-grid">
+            <button class="btn" id="btn-skydive" title="Skydive Screen Awareness (Ctrl+Space)">SKY: ON</button>
+            <button class="btn" id="btn-type" title="Offline Voice Dictation">TYPE: OFF</button>
+            <button class="btn" id="btn-quiet" title="Quiet Mode (Mute Voice Output)">QUIET: OFF</button>
+            <button class="btn" id="btn-compact" title="Compact HUD Layout">COMPACT: OFF</button>
+        </div>
+    </div>
+    <div class="drawer-sec">
+        <div class="drawer-lbl">Conversation Mode</div>
+        <div class="pill-grid" id="mode-pills">
+            <button class="btn mode-pill" data-mode="jarvis">JARVIS</button>
+            <button class="btn mode-pill" data-mode="buddy">BUDDY</button>
+            <button class="btn mode-pill" data-mode="coder">CODER</button>
+            <button class="btn mode-pill" data-mode="study">STUDY</button>
+            <button class="btn mode-pill" data-mode="fast">FAST</button>
+        </div>
+    </div>
+    <div class="drawer-sec">
+        <div class="drawer-lbl">Personas</div>
+        <div class="pill-grid">
+            <button class="btn persona-pill" data-persona="jarvis">JARVIS</button>
+            <button class="btn persona-pill" data-persona="friday">FRIDAY</button>
+            <button class="btn persona-pill" data-persona="karen">KAREN</button>
+            <button class="btn persona-pill" data-persona="edith">EDITH</button>
+            <button class="btn" id="btn-persona" title="Cycle Persona">NEXT</button>
+        </div>
+    </div>
 </div>
-<div class="hud" id="status">Standby</div>
-<div class="hud" id="caption">Say "Hey Jarvis" to begin.</div>
-<div class="hud" id="inputbar">
-    <input id="cmd" placeholder="or type a command and press Enter" autocomplete="off">
-    <button class="btn" id="btn-send">SEND</button>
+
+<div class="hud" id="log-drawer">
+    <div id="log-head">
+        <span>DAILY CHATS</span>
+        <div id="log-head-btns">
+            <button class="btn" id="btn-new-chat" title="Create New Chat">+ NEW</button>
+            <button class="btn" id="btn-save-chat" title="Save Chat to Documents">SAVE</button>
+            <button class="btn" id="btn-clear-chat" title="Clear Current Chat">CLEAR</button>
+        </div>
+    </div>
+    <div id="chat-sessions"></div>
+    <div id="log"></div>
 </div>
-<div class="hud" id="log"></div>
+
+<div class="hud" id="bottom-dock">
+    <div id="status">Standby</div>
+    <div id="caption">Say "Hey Jarvis" to begin.</div>
+    <div id="inputbar">
+        <input id="cmd" placeholder="or type a command and press Enter" autocomplete="off">
+        <button class="btn" id="btn-send">SEND</button>
+    </div>
+</div>
 
 <div id="perm">
     <div id="permbox">
@@ -757,20 +923,16 @@ HTML_GUI = r"""<!DOCTYPE html>
 
     function addStatic(x, y, z, s, hot) { P.push({ k: 0, x: x, y: y, z: z, s: s, hot: hot, ph: Math.random() * 6.283 }); }
 
-    // spiral-wound shell
     for (let i = 0; i < 1500; i++) {
         const yy = 1 - 2 * (i + 0.5) / 1500, rr = Math.sqrt(1 - yy * yy), th = GA * i * 2.6;
         const rad = 0.74 + 0.26 * Math.pow(Math.random(), 0.6);
         addStatic(Math.cos(th) * rr * rad, yy * rad, Math.sin(th) * rr * rad, rnd(0.6, 1.5), Math.random() < 0.12 ? 1 : 0);
     }
-    // bright core
     for (let i = 0; i < 520; i++) addStatic(gauss() * 0.26, gauss() * 0.26, gauss() * 0.26, rnd(0.7, 2.0), Math.random() < 0.55 ? 1 : 0);
-    // outer dust
     for (let i = 0; i < 260; i++) {
         const u = rnd(0, 6.283), v = rnd(-1, 1), rr = Math.sqrt(1 - v * v), r = rnd(1.3, 2.0);
         addStatic(Math.cos(u) * rr * r, v * r, Math.sin(u) * rr * r, rnd(0.5, 1.1), 0);
     }
-    // orbit rings: radius, tilt X, tilt Z, angular speed
     [[0.98, 0.45, 0.10, 0.35], [1.10, -0.70, 0.30, -0.28], [1.24, 1.20, -0.20, 0.20], [0.88, -1.10, 0.50, -0.40]].forEach(function (c) {
         const tx = c[1], tz = c[2];
         for (let i = 0; i < 260; i++) {
@@ -779,7 +941,6 @@ HTML_GUI = r"""<!DOCTYPE html>
                      s: rnd(0.6, 1.4), hot: Math.random() < 0.2 ? 1 : 0, ph: Math.random() * 6.283 });
         }
     });
-    // spiral arms sweeping out from the core
     for (let arm = 0; arm < 5; arm++) {
         for (let i = 0; i < 150; i++) {
             const u = Math.pow(i / 150, 0.85);
@@ -796,7 +957,7 @@ HTML_GUI = r"""<!DOCTYPE html>
     for (let b = 0; b < NB * 2; b++) buckets.push([]);
 
     /* ------------------------------------------------------------ state */
-    let mode = 'idle', level = 0, targetLevel = 0.05, micLevel = 0;
+    let mode = 'idle', level = 0, targetLevel = 0.05, micLevel = 0, compactHud = false;
     let rotY = 0, rotX = -0.35, vy = 0, vx = 0, zoom = 1, drag = false, lx = 0, ly = 0;
     let spinMul = 1, step = 1, emaDt = 0.016, last = 0, lastAdj = 0;
 
@@ -819,18 +980,18 @@ HTML_GUI = r"""<!DOCTYPE html>
             rotX += vx; vx *= 0.90;
             rotX += (-0.35 - rotX) * 0.004;
         }
-        // adaptive quality: if the machine can't keep up, draw fewer particles
         emaDt += (dt - emaDt) * 0.05;
         if (t - lastAdj > 2 && emaDt > 0.045 && step < 3) { step++; lastAdj = t; }
     }
 
     function render(t) {
         ctx.globalCompositeOperation = 'source-over';
-        ctx.fillStyle = 'rgba(4,3,2,0.34)';            // short trails = soft glow
+        ctx.fillStyle = 'rgba(4,3,2,0.34)';
         ctx.fillRect(0, 0, W, H);
 
         const cx = W / 2, cy = H / 2 - 48;
-        const R = Math.min(W, H) * 0.225 * zoom * (1 + 0.025 * Math.sin(t * 1.3) + level * 0.10);
+        const cScale = compactHud ? 0.84 : 1.0;
+        const R = Math.min(W, H) * 0.225 * zoom * cScale * (1 + 0.025 * Math.sin(t * 1.3) + level * 0.10);
 
         ctx.globalCompositeOperation = 'lighter';
         const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, R * (1.25 + level * 0.5));
@@ -885,7 +1046,6 @@ HTML_GUI = r"""<!DOCTYPE html>
         ctx.globalCompositeOperation = 'lighter';
         const fast = mode === 'thinking' ? 4 : 1;
 
-        // rotating tick ring
         const rt = R * 1.62;
         ctx.save();
         ctx.translate(cx, cy);
@@ -901,7 +1061,6 @@ HTML_GUI = r"""<!DOCTYPE html>
         ctx.stroke();
         ctx.restore();
 
-        // sweeping arcs
         const arcs = [[1.45, 0.8, 2.2, 0.12, 0.55], [1.52, 3.4, 1.4, -0.18, 0.5], [1.38, 5.2, 1.1, 0.25, 0.45], [1.75, 1.9, 0.7, -0.07, 0.4]];
         ctx.lineWidth = 2;
         for (let i = 0; i < arcs.length; i++) {
@@ -912,11 +1071,10 @@ HTML_GUI = r"""<!DOCTYPE html>
             ctx.stroke();
         }
 
-        // frame corners + edge ruler marks
-        const m = 14, L = 34;
+        const m = 12, L = 28;
         ctx.lineWidth = 1.5;
-        ctx.strokeStyle = hsl(55, 0.6);
-        const corners = [[m, m, 1, 1], [W - m, m, -1, 1], [m, H - m, 1, -1], [W - m, H - m, -1, -1]];
+        ctx.strokeStyle = hsl(55, 0.55);
+        const corners = [[m, m + 42, 1, 1], [W - m, m + 42, -1, 1], [m, H - m, 1, -1], [W - m, H - m, -1, -1]];
         for (let i = 0; i < corners.length; i++) {
             const c = corners[i];
             ctx.beginPath();
@@ -926,15 +1084,14 @@ HTML_GUI = r"""<!DOCTYPE html>
             ctx.stroke();
         }
         ctx.fillStyle = hsl(55, 0.5);
-        ctx.fillRect(m, cy, 26, 1); ctx.fillRect(W - m - 26, cy, 26, 1);
-        ctx.fillRect(cx - 1, m + 44, 1, 14); ctx.fillRect(cx - 1, H - m - 10, 1, 10);
+        ctx.fillRect(m, cy, 22, 1); ctx.fillRect(W - m - 22, cy, 22, 1);
+        ctx.fillRect(cx - 1, m + 44, 1, 12); ctx.fillRect(cx - 1, H - m - 10, 1, 10);
 
-        // small corner widget (bottom-right)
-        const wx = W - 46, wy = H - 46;
+        const wx = W - 40, wy = H - 36;
         ctx.lineWidth = 1.2;
         ctx.strokeStyle = hsl(60, 0.7);
-        ctx.beginPath(); ctx.arc(wx, wy, 11, 0, 6.2832); ctx.stroke();
-        ctx.beginPath(); ctx.arc(wx, wy, 5, t * 2, t * 2 + 4); ctx.stroke();
+        ctx.beginPath(); ctx.arc(wx, wy, 10, 0, 6.2832); ctx.stroke();
+        ctx.beginPath(); ctx.arc(wx, wy, 4.5, t * 2, t * 2 + 4); ctx.stroke();
     }
 
     let rafId = 0;
@@ -973,7 +1130,7 @@ HTML_GUI = r"""<!DOCTYPE html>
     cv.addEventListener('dblclick', function () { zoom = 1; rotX = -0.35; });
 
     /* ------------------------------------------------ text / log / status */
-    const logEl = $('log'), cap = $('caption');
+    const logEl = $('log'), logDrawer = $('log-drawer'), modesDrawer = $('modes-drawer'), cap = $('caption');
     function tail(text) { return text.length > 230 ? '…' + text.slice(-230) : text; }
     function pushLog(cls, text) {
         const d = document.createElement('div');
@@ -989,7 +1146,7 @@ HTML_GUI = r"""<!DOCTYPE html>
         $('status').innerText = text;
         const l = String(text).toLowerCase();
         if (/\bwake\b/.test(l)) mode = 'wake';
-        else if (/working|search|install|Scanning|vision/.test(l)) mode = 'tool';
+        else if (/working|search|install|scanning|vision/.test(l)) mode = 'tool';
         else if (/listen|awaiting|dictat/.test(l)) mode = 'listening';
         else if (/transcrib|think/.test(l)) mode = 'thinking';
         else if (/speak|playing|launch|brows/.test(l)) mode = 'speaking';
@@ -1001,6 +1158,40 @@ HTML_GUI = r"""<!DOCTYPE html>
         if (sender === 'user') { pushLog('u', 'You: ' + text); cap.innerText = '› ' + tail(text); }
         else { pushLog('j', 'JARVIS: ' + text); cap.innerText = tail(text); }
     };
+    window.clearChatLog = function () {
+        liveEl = null;
+        logEl.innerHTML = '';
+        cap.innerText = 'Fresh chat ready.';
+    };
+    window.loadChatLog = function (items) {
+        liveEl = null;
+        logEl.innerHTML = '';
+        if (!Array.isArray(items) || !items.length) {
+            cap.innerText = 'Say "Hey Jarvis" or type below.';
+            return;
+        }
+        items.forEach(function (it) {
+            if (!it || !it.text) return;
+            if (it.sender === 'user') pushLog('u', 'You: ' + it.text);
+            else pushLog('j', 'JARVIS: ' + it.text);
+        });
+        const lastItem = items[items.length - 1];
+        if (lastItem && lastItem.text) cap.innerText = tail(lastItem.text);
+    };
+    window.setChatSessions = function (sessions) {
+        const box = $('chat-sessions');
+        if (!box) return;
+        box.innerHTML = '';
+        if (!Array.isArray(sessions)) return;
+        sessions.forEach(function (s) {
+            const b = document.createElement('button');
+            b.className = 'sess-chip' + (s.is_active ? ' active' : '');
+            b.innerText = s.day_label + (s.turn_count ? ' (' + s.turn_count + ')' : '');
+            b.title = s.day_key + ' — ' + s.title;
+            b.onclick = function () { api('switch_chat', s.id); };
+            box.appendChild(b);
+        });
+    };
     window.streamJarvis = function (text) {
         if (!liveEl) liveEl = pushLog('j', '');
         liveEl.innerText = 'JARVIS: ' + text;
@@ -1010,8 +1201,21 @@ HTML_GUI = r"""<!DOCTYPE html>
     window.endStream = function () { liveEl = null; };
     window.setLevel = function (x) { micLevel = Math.max(0, Math.min(1, Number(x) || 0)); };
     window.setMemory = function (n) { $('b-mem').innerText = String(n); };
-    window.setPersona = function (name) { const el = $('b-persona'); if (el) el.innerText = String(name || 'JARVIS').toUpperCase(); };
+    window.setPersona = function (name) {
+        const p = String(name || 'JARVIS').toUpperCase();
+        const el = $('b-persona'); if (el) el.innerText = p;
+        document.querySelectorAll('.persona-pill').forEach(function (btn) {
+            btn.classList.toggle('active', btn.dataset.persona.toUpperCase() === p);
+        });
+    };
     window.setModel = function (name) { const el = $('b-model'); if (el) el.innerText = String(name || ''); };
+    window.setModeState = function (m) {
+        const modeName = String(m || 'jarvis').toLowerCase();
+        const el = $('b-mode'); if (el) el.innerText = modeName.toUpperCase();
+        document.querySelectorAll('.mode-pill').forEach(function (btn) {
+            btn.classList.toggle('active', btn.dataset.mode === modeName);
+        });
+    };
     window.setMicState = function (muted) {
         const b = $('btn-mic');
         if (!b) return;
@@ -1047,6 +1251,23 @@ HTML_GUI = r"""<!DOCTYPE html>
         b.style.borderColor = on ? '#ffd76a' : '';
         b.style.color = on ? '#ffd76a' : '';
     };
+    window.setQuietState = function (on) {
+        const b = $('btn-quiet');
+        if (!b) return;
+        b.innerText = on ? 'QUIET: ON' : 'QUIET: OFF';
+        b.style.borderColor = on ? '#ffd76a' : '';
+        b.style.color = on ? '#ffd76a' : '';
+    };
+    window.setCompactState = function (on) {
+        compactHud = Boolean(on);
+        document.body.classList.toggle('compact-hud', compactHud);
+        const b = $('btn-compact');
+        if (b) {
+            b.innerText = compactHud ? 'COMPACT: ON' : 'COMPACT: OFF';
+            b.style.borderColor = compactHud ? '#66d9ff' : '';
+            b.style.color = compactHud ? '#66d9ff' : '';
+        }
+    };
     window.setAccess = function (level) {
         const el = $('b-access');
         el.innerText = level;
@@ -1054,21 +1275,11 @@ HTML_GUI = r"""<!DOCTYPE html>
         const btn = $('btn-access');
         if (btn) { btn.dataset.level = level; btn.innerText = level; }
     };
-
-    window.setColorsVisible = function (on) {
-        // colors are purely voice-driven now — the swatch dots and the button
-        // are no longer present in the page, so this is a no-op kept only so the
-        // Python side can keep calling it without error during upgrades.
-    };
+    window.setColorsVisible = function (on) {};
 
     /* ------------------------------------------------------------ colors */
     let themes = {};
-    function markActive() {
-        // swatches are gone; keep the empty function for parity with css helpers
-    }
-    window.initThemes = function (obj) {
-        themes = obj;
-    };
+    window.initThemes = function (obj) { themes = obj; };
     window.setThemeHSL = function (name, h, s) {
         theme.name = name; theme.h = h; theme.s = s;
         document.documentElement.style.setProperty('--h', h);
@@ -1098,11 +1309,8 @@ HTML_GUI = r"""<!DOCTYPE html>
             $('permcmd').value = '';
             $('permcmdwrap').classList.remove('open');
         }
-        if (allowSession) {
-            $('allow-session').classList.add('open');
-        } else {
-            $('allow-session').classList.remove('open');
-        }
+        if (allowSession) $('allow-session').classList.add('open');
+        else $('allow-session').classList.remove('open');
         $('perm').classList.add('open');
         clearTimeout(permTimer);
         permTimer = setTimeout(function () { answer(false, false); }, 46000);
@@ -1111,8 +1319,7 @@ HTML_GUI = r"""<!DOCTYPE html>
         $('perm').classList.remove('open');
         $('permcmdwrap').classList.remove('open');
         $('allow-session').classList.remove('open');
-        permId = null;
-        permEditable = false;
+        permId = null; permEditable = false;
         clearTimeout(permTimer);
     };
     $('allow').onclick = function () { answer(true, false); };
@@ -1153,36 +1360,32 @@ HTML_GUI = r"""<!DOCTYPE html>
             cmd.focus();
         }
     });
-    if ($('btn-call')) {
-        $('btn-call').onclick = function () {
-            try { if (window.pywebview && window.pywebview.api) window.pywebview.api.toggle_call_mode(); } catch (e) {}
-        };
-    }
-    if ($('btn-skydive')) {
-        $('btn-skydive').onclick = function () {
-            try { if (window.pywebview && window.pywebview.api) window.pywebview.api.toggle_skydive_watch(); } catch (e) {}
-        };
-    }
-    if ($('btn-mic')) {
-        $('btn-mic').onclick = function () {
-            try { if (window.pywebview && window.pywebview.api) window.pywebview.api.toggle_mic(); } catch (e) {}
-        };
-    }
-    if ($('btn-type')) {
-        $('btn-type').onclick = function () {
-            try { if (window.pywebview && window.pywebview.api) window.pywebview.api.toggle_typing_plugin(); } catch (e) {}
-        };
-    }
+    $('btn-call').onclick = function () { api('toggle_call_mode'); };
+    $('btn-skydive').onclick = function () { api('toggle_skydive_watch'); };
+    $('btn-mic').onclick = function () { api('toggle_mic'); };
+    $('btn-type').onclick = function () { api('toggle_typing_plugin'); };
+    $('btn-quiet').onclick = function () { api('toggle_quiet_mode'); };
+    $('btn-compact').onclick = function () { api('toggle_compact_mode'); };
+    $('btn-modes').onclick = function () {
+        modesDrawer.classList.toggle('open');
+        if (modesDrawer.classList.contains('open')) logDrawer.classList.remove('open');
+    };
     $('btn-log').onclick = function () {
-        logEl.classList.toggle('open');
-        document.body.classList.toggle('log-open', logEl.classList.contains('open'));
+        logDrawer.classList.toggle('open');
+        if (logDrawer.classList.contains('open')) modesDrawer.classList.remove('open');
+        document.body.classList.toggle('log-open', logDrawer.classList.contains('open'));
     };
-    $('btn-access').onclick = function () {
-        try { if (window.pywebview && window.pywebview.api) window.pywebview.api.cycle_access(); } catch (e) {}
-    };
-    $('btn-persona').onclick = function () {
-        try { if (window.pywebview && window.pywebview.api) window.pywebview.api.cycle_persona(); } catch (e) {}
-    };
+    $('btn-new-chat').onclick = function () { api('new_chat'); };
+    $('btn-save-chat').onclick = function () { api('export_chat'); };
+    $('btn-clear-chat').onclick = function () { api('clear_chat', false); };
+    $('btn-access').onclick = function () { api('cycle_access'); };
+    $('btn-persona').onclick = function () { api('cycle_persona'); };
+    document.querySelectorAll('.mode-pill').forEach(function (btn) {
+        btn.onclick = function () { api('set_mode', btn.dataset.mode); };
+    });
+    document.querySelectorAll('.persona-pill').forEach(function (btn) {
+        btn.onclick = function () { api('switch_persona', btn.dataset.persona); };
+    });
     setTimeout(function () { cmd.focus(); }, 150);
 })();
 </script>
@@ -1207,30 +1410,38 @@ chat_memory = [
 # --------------------------------------------------------------- helpers ----
 def ui_status(window, text):
     try:
-        window.evaluate_js(f"updateStatus({json.dumps(text)});")
+        window.evaluate_js(
+            f'if (typeof updateStatus === "function") updateStatus({json.dumps(text)});'
+        )
     except Exception as e:
         print(f"UI status error: {e}")
 
 
 def ui_message(window, sender, text):
     try:
-        window.evaluate_js(f"addMessage({json.dumps(sender)}, {json.dumps(text)});")
+        window.evaluate_js(
+            f'if (typeof addMessage === "function") addMessage({json.dumps(sender)}, {json.dumps(text)});'
+        )
     except Exception as e:
         print(f"UI message error: {e}")
 
 
 def ui_stream(window, text):
     try:
-        window.evaluate_js(f"streamJarvis({json.dumps(text)});")
+        window.evaluate_js(
+            f'if (typeof streamJarvis === "function") streamJarvis({json.dumps(text)});'
+        )
     except Exception as e:
         print(f"UI stream error: {e}")
 
 
 def ui_stream_end(window):
     try:
-        window.evaluate_js("endStream();")
-    except Exception:
-        pass
+        window.evaluate_js(
+            'if (typeof endStream === "function") endStream();'
+        )
+    except Exception as e:
+        print(f"UI stream-end error: {e}")
 
 
 def normalize(text):
@@ -1609,6 +1820,7 @@ _HALLUCINATIONS = {
     "[inaudible]", "( inaudible )", "hey joe", "ndi.gov",
     "i have thought about it for a long time", "nice. i have thought about it for a long time",
     "i've thought about it for a long time",
+    "we'll have a chat with some other", "oh", "ah", "uh", "um", "eh", "er", "huh",
 }
 _HALLUCINATION_SUBSTRINGS = (
     "thanks for watching",
@@ -1636,6 +1848,7 @@ _HALLUCINATION_SUBSTRINGS = (
     "thanks for tuning in",
     "ndi.gov",
     "at the bottom of",
+    "we'll have a chat with some other",
     "www.",
 )
 _PROMPT_ECHO = "desktop assistant named jarvis"
@@ -1658,10 +1871,15 @@ def _strip_hallucination(text):
     for junk in _HALLUCINATION_SUBSTRINGS:
         if junk in low:
             return ""
-    # Drop Whisper repetition-loop & vowel/char-stretch artifacts (e.g. "animaaaaaaaaa...", "ndra, ndra...")
+    # Drop Whisper repetition-loop & vowel/char-stretch artifacts (e.g. "animaaaaaaaaa...", "ndra, ndra...", "وانا كم! وانا كم")
     if re.search(r"(.)\1{5,}", low):
         return ""
     if re.search(r"\b([a-z]{2,})\b(?:[\s,.-]+\1\b){2,}", low):
+        return ""
+    # Unicode word / short-phrase repetition loops (catches Arabic/Tamil/Hindi hallucinations)
+    if re.search(r"(\S{2,})(?:[\s,!.\-?]+\1){2,}", low):
+        return ""
+    if re.search(r"(\S+\s+\S+)(?:[\s,!.\-?]+\1)+", low):
         return ""
     words = re.findall(r"[a-z]{2,}", low)
     # Drop isolated consonant-cluster / impossible-coda Whisper noise bursts (e.g. "spurpotp")
@@ -1676,7 +1894,15 @@ def _strip_hallucination(text):
     return t
 
 
-_current_voice = {"name": "libritts" if voice_manager.is_voice_available("libritts") else "lessac"}
+_current_voice = {
+    "name": next(
+        (
+            name for name in ("ryan", "joe", "kusal", "libritts", "lessac")
+            if voice_manager.is_voice_available(name)
+        ),
+        "libritts",
+    )
+}
 _current_personality = {"name": "jarvis"}
 
 
@@ -1820,9 +2046,11 @@ def _is_tts_echo(command_text, window_sec=20.0, interrupted=False):
 def speak(text):
     """Blocking TTS via unified voice_manager. Waits TTS_COOLDOWN after uninterrupted
     playback so the mic does not pick up JARVIS's own voice."""
+    if quiet_mode_on():
+        return True
     clean = voice_manager.sanitize_spoken_text(text)
     if not clean:
-        return
+        return True
     _record_tts_spoken(clean)
     ok = voice_manager.synthesize_and_play(
         clean,
@@ -1834,6 +2062,9 @@ def speak(text):
     if ok:
         _record_tts_spoken(clean)
         time.sleep(TTS_COOLDOWN)
+        return True
+    print(f"[Voice] Speech output failed for the selected '{current_voice()}' voice.")
+    return False
 
 
 # ---------- personality / buddy mode ----------
@@ -1849,6 +2080,7 @@ def set_personality(name, persist=True):
         cfg = _read_json(CONFIG_PATH, {})
         cfg["personality"] = name
         _write_json(CONFIG_PATH, cfg)
+    ui_eval(f"if (typeof setModeState === 'function') setModeState({json.dumps(name)});")
     return True, f"Mode: {PERSONALITY_MODES[name]['label']}."
 
 
@@ -1864,9 +2096,17 @@ def respond(window, reply, status, log=True):
     ui_message(window, "jarvis", reply)
     if log:
         mem_log_action(reply)          # remembered, so JARVIS can say what it did earlier
+    if quiet_mode_on():
+        next_status = "Listening (Live Call)..." if (status == "Standby" and call_mode_on()) else status
+        ui_status(window, next_status)
+        return
     ui_status(window, "Speaking...")   # orb animates while the voice plays
-    speak(reply)                       # blocks until finished
-    next_status = "Listening (Live Call)..." if (status == "Standby" and call_mode_on()) else status
+    spoken = speak(reply) is not False # blocks until finished
+    next_status = (
+        "Voice unavailable (check audio output)"
+        if not spoken
+        else ("Listening (Live Call)..." if (status == "Standby" and call_mode_on()) else status)
+    )
     ui_status(window, next_status)
 
 
@@ -2593,7 +2833,7 @@ def _type_text(text, speed=None, add_leading_space=False):
 
 
 _TYPING_SEARCH_OVERRIDE_RE = re.compile(
-    r"^\s*type\s+(.+?)\s+(?:so|and|then|,)?\s*(?:please\s+)?search(?:\s+it|\s+that|\s+this)?\s+(?:in|on)\s+(?:the\s+)?(?:browser|web|google|firefox|chrome)\b.*$",
+    r"^\s*type\s+(.+?)\s*(?:,\s*)?(?:so|and|then|to)?\s*(?:please\s+)?search(?:\s+it|\s+that|\s+this)?\s+(?:in|on)\s+(?:the\s+)?(?:browser|web|google|firefox|chrome)\b.*$",
     re.I,
 )
 
@@ -2889,6 +3129,18 @@ def _format_and_summarize_web_results(query, tool_res):
                 model_override=OLLAMA_MODEL,
             )
             if reply and "cannot" not in reply.lower() and len(reply) > 15:
+                missing_results = []
+                for result in results[:4]:
+                    title = str(result.get("title") or "").strip()
+                    if title and title.casefold() not in reply.casefold():
+                        snippet = str(result.get("snippet") or "").strip()
+                        missing_results.append(
+                            f"{title}: {snippet[:180]}" if snippet else title
+                        )
+                if missing_results:
+                    reply = f"{reply.rstrip()}\n\nSearch results:\n" + "\n".join(
+                        f"- {item}" for item in missing_results
+                    )
                 return reply
         except Exception:
             pass
@@ -3945,19 +4197,28 @@ def chat_streaming(window, *, fast_mode=False, target_lang=None):
     sentence is queued to voice_manager.SpeechStreamer at a natural companion speaking pace."""
     full, speaking = "", False
     done_reason = ""
+    tts_error = None
+    if current_personality() == "fast":
+        fast_mode = True
     eff_lang = (target_lang or "en").strip().lower()
     guard = ollama_service.compute_resource_guardrails()
     active_model = ollama_service.select_runtime_llm_model(
         OLLAMA_MODEL, guard, fast_call=fast_mode
     )
-    base = 120 if fast_mode else 360
+    base = 140 if fast_mode else 420
+    if current_personality() in ("coder", "study"):
+        base = max(base, 460)
     if eff_lang not in ("en", "tanglish"):
-        base = max(base, 420)
-    num_predict = min(personality_tokens(base, fast_mode), guard["max_predict"])
+        base = max(base, 440)
+    p_tokens = personality_tokens(base, fast_mode)
+    if fast_mode:
+        num_predict = min(p_tokens, max(140, int(guard["max_predict"])))
+    else:
+        num_predict = max(p_tokens, min(280, p_tokens))
     if eff_lang not in ("en", "tanglish"):
-        num_predict = max(num_predict, min(420, int(guard["max_predict"])))
-    timeout = 20 if fast_mode else 45
-    temp = 0.5 if fast_mode else (0.7 if current_personality() == "buddy" else 0.58)
+        num_predict = max(num_predict, min(420, max(280, int(guard["max_predict"]))))
+    timeout = 20 if fast_mode else 50
+    temp = 0.5 if fast_mode else (0.7 if current_personality() == "buddy" else (0.42 if current_personality() == "coder" else 0.58))
     opts = ollama_service._gpu_ollama_options(
         guard, {"num_predict": num_predict, "temperature": temp, "num_ctx": guard["num_ctx"]}
     )
@@ -3979,12 +4240,22 @@ def chat_streaming(window, *, fast_mode=False, target_lang=None):
                 f"\nIMPORTANT: The user is conversing in {lang_name}. "
                 f"Reply accurately, naturally, and completely in {lang_name} using plain spoken sentences only, without cutting off mid-word."
             )
-    streamer = voice_manager.SpeechStreamer(
-        persona_id="jarvis",
-        voice_id=current_voice(),
-        wav_path=TTS_WAV,
-        lang_code=None if eff_lang in ("en", "tanglish") else eff_lang,
-    )
+    quiet = quiet_mode_on()
+    if quiet:
+        class _SilentStreamer:
+            interrupted = False
+            error = None
+            def feed(self, _p): pass
+            def flush(self): pass
+            def wait(self, timeout=45.0): return True
+        streamer = _SilentStreamer()
+    else:
+        streamer = voice_manager.SpeechStreamer(
+            persona_id="jarvis",
+            voice_id=current_voice(),
+            wav_path=TTS_WAV,
+            lang_code=None if eff_lang in ("en", "tanglish") else eff_lang,
+        )
     try:
         with requests.post(
             OLLAMA_URL,
@@ -4011,15 +4282,16 @@ def chat_streaming(window, *, fast_mode=False, target_lang=None):
                 if piece:
                     full += piece
                     ui_stream(window, _clean_stream_display(full))
-                    if not speaking:
+                    if not speaking and not quiet:
                         ui_status(window, "Speaking...")
                         speaking = True
                     streamer.feed(piece)
                 if data.get("done"):
                     done_reason = str(data.get("done_reason") or "")
                     break
-                if fast_mode and eff_lang in ("en", "tanglish") and len(full) > 220:
-                    break
+                if fast_mode and eff_lang in ("en", "tanglish"):
+                    if len(full) > 360 or (len(full) > 220 and re.search(r'[.!?]["\')\]]?$', full.strip())):
+                        break
 
         # If token budget ended mid-sentence on an explanation, cleanly finish the last thought
         if (
@@ -4028,12 +4300,12 @@ def chat_streaming(window, *, fast_mode=False, target_lang=None):
             and full.strip()
             and (done_reason == "length" or not re.search(r'[.!?]["\')\]]?$', full.strip()))
         ):
-            cont_msgs = list(chat_memory) + [
+            cont_msgs = list(send_msgs) + [
                 {"role": "assistant", "content": full.strip()},
                 {"role": "user", "content": "Finish your incomplete answer concisely in 1 to 2 complete plain sentences."},
             ]
             cont_opts = ollama_service._gpu_ollama_options(
-                guard, {"num_predict": 110, "temperature": temp, "num_ctx": guard["num_ctx"]}
+                guard, {"num_predict": 160, "temperature": temp, "num_ctx": guard["num_ctx"]}
             )
             try:
                 with requests.post(
@@ -4069,8 +4341,15 @@ def chat_streaming(window, *, fast_mode=False, target_lang=None):
 
         if not streamer.interrupted:
             streamer.flush()
-            streamer.wait(timeout=45.0)
-            if not streamer.interrupted and full.strip():
+            speech_finished = streamer.wait(timeout=45.0)
+            stream_error = getattr(streamer, "error", None)
+            if isinstance(stream_error, str) and stream_error:
+                tts_error = stream_error
+                print(f"[Voice] {stream_error}")
+            elif not speech_finished and not streamer.interrupted:
+                tts_error = "Speech playback did not finish before the 45-second timeout."
+                print(f"[Voice] {tts_error}")
+            if not tts_error and not streamer.interrupted and full.strip():
                 _record_tts_spoken(_clean_stream_display(full))
                 time.sleep(TTS_COOLDOWN)
         clean_full = _clean_stream_display(full)
@@ -4084,8 +4363,10 @@ def chat_streaming(window, *, fast_mode=False, target_lang=None):
         ui_stream_end(window)
         ui_status(
             window,
-            "Dictating (Human Speed)..." if typing_mode_on() else (
-                "Listening (Live Call)..." if call_mode_on() else "Standby"
+            tts_error or (
+                "Dictating (Human Speed)..." if typing_mode_on() else (
+                    "Listening (Live Call)..." if call_mode_on() else "Standby"
+                )
             ),
         )
 
@@ -4153,6 +4434,24 @@ def ui_level_push(rms):
 _db = None
 _db_lock = threading.RLock()
 _summarizing = False
+_active_session_id = {"id": ""}
+
+
+def _today_key():
+    return datetime.date.today().strftime("%Y-%m-%d")
+
+
+def _session_day_label(day_key):
+    try:
+        d = datetime.date.fromisoformat(day_key)
+    except Exception:
+        return day_key
+    today = datetime.date.today()
+    if d == today:
+        return "Today"
+    if d == today - datetime.timedelta(days=1):
+        return "Yesterday"
+    return f"{d:%a %d %b %Y}"
 
 
 def mem_init():
@@ -4162,12 +4461,29 @@ def mem_init():
     with _db_lock:
         _db.executescript(
             """
-            CREATE TABLE IF NOT EXISTS turns (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, role TEXT, content TEXT);
+            CREATE TABLE IF NOT EXISTS turns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL,
+                role TEXT,
+                content TEXT,
+                session_id TEXT DEFAULT ''
+            );
             CREATE TABLE IF NOT EXISTS actions (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, command TEXT, result TEXT);
             CREATE TABLE IF NOT EXISTS facts (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, text TEXT);
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE IF NOT EXISTS chat_sessions (
+                id TEXT PRIMARY KEY,
+                day_key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                summary TEXT DEFAULT ''
+            );
             """
         )
+        cols = [r[1] for r in _db.execute("PRAGMA table_info(turns)").fetchall()]
+        if "session_id" not in cols:
+            _db.execute("ALTER TABLE turns ADD COLUMN session_id TEXT DEFAULT ''")
         _db.commit()
 
 
@@ -4181,8 +4497,211 @@ def _q(sql, args=(), fetch=False):
     return rows
 
 
+def current_chat_session_id():
+    return _active_session_id.get("id") or ""
+
+
+def create_chat_session(day_key=None, title=None, switch=True, push_ui=True):
+    """Create a fresh daily chat session (multiple chats per day supported)."""
+    if _db is None:
+        mem_init()
+    dkey = day_key or _today_key()
+    now = time.time()
+    existing = {r[0] for r in _q("SELECT id FROM chat_sessions WHERE day_key=?", (dkey,), fetch=True)}
+    if dkey not in existing:
+        sid = dkey
+        default_title = f"Chat — {_session_day_label(dkey)}"
+    else:
+        idx = 2
+        while f"{dkey}_{idx}" in existing:
+            idx += 1
+        sid = f"{dkey}_{idx}"
+        default_title = f"New Chat #{idx}"
+    final_title = (title or default_title).strip()
+    _q(
+        "INSERT INTO chat_sessions(id, day_key, title, created_at, updated_at, summary) VALUES (?,?,?,?,?,?)",
+        (sid, dkey, final_title, now, now, ""),
+    )
+    if switch:
+        _active_session_id["id"] = sid
+        chat_memory[:] = [{"role": "system", "content": build_system_prompt()}]
+        try:
+            memory_manager.clear_persona_turns("jarvis")
+        except Exception:
+            pass
+        if push_ui:
+            ui_eval("if (typeof clearChatLog === 'function') clearChatLog();")
+            push_chat_sessions()
+    return sid
+
+
+def get_or_continue_today_session():
+    """Continue today's latest chat session if one exists, otherwise create today's fresh session."""
+    if _db is None:
+        mem_init()
+    dkey = _today_key()
+    rows = _q(
+        "SELECT id FROM chat_sessions WHERE day_key=? ORDER BY updated_at DESC, created_at DESC LIMIT 1",
+        (dkey,),
+        fetch=True,
+    )
+    if rows:
+        sid = rows[0][0]
+    else:
+        sid = create_chat_session(day_key=dkey, switch=False, push_ui=False)
+    _active_session_id["id"] = sid
+    return sid
+
+
+def list_chat_sessions(limit=50):
+    if _db is None:
+        return []
+    rows = _q(
+        """
+        SELECT s.id, s.day_key, s.title, s.created_at, s.updated_at,
+               (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id) AS turn_count
+        FROM chat_sessions s
+        ORDER BY s.day_key DESC, s.updated_at DESC, s.created_at DESC
+        LIMIT ?
+        """,
+        (limit,),
+        fetch=True,
+    )
+    active_sid = current_chat_session_id()
+    out = []
+    for sid, dkey, title, created_at, updated_at, turn_count in rows:
+        out.append({
+            "id": sid,
+            "day_key": dkey,
+            "day_label": _session_day_label(dkey),
+            "title": title,
+            "created_at": created_at,
+            "updated_at": updated_at,
+            "turn_count": int(turn_count or 0),
+            "is_active": (sid == active_sid),
+        })
+    return out
+
+
+def get_session_turns(session_id=None, limit=200):
+    sid = session_id or current_chat_session_id()
+    if not sid:
+        return []
+    rows = _q(
+        "SELECT ts, role, content FROM turns WHERE session_id=? ORDER BY id DESC LIMIT ?",
+        (sid, limit),
+        fetch=True,
+    )
+    return [
+        {"ts": ts, "role": r, "content": c}
+        for ts, r, c in reversed(rows)
+        if not ollama_service.is_corrupt_memory_text(c)
+    ]
+
+
+def push_chat_sessions():
+    sessions = list_chat_sessions()
+    ui_eval(f"if (typeof setChatSessions === 'function') setChatSessions({json.dumps(sessions)});")
+
+
+def push_session_log(session_id=None):
+    turns = get_session_turns(session_id=session_id, limit=200)
+    payload = [{"sender": "user" if t["role"] == "user" else "jarvis", "text": t["content"]} for t in turns]
+    ui_eval(f"if (typeof loadChatLog === 'function') loadChatLog({json.dumps(payload)});")
+
+
+def switch_chat_session(session_id, push_ui=True):
+    rows = _q("SELECT id, day_key, title FROM chat_sessions WHERE id=?", (session_id,), fetch=True)
+    if not rows:
+        return False, None
+    sid, dkey, title = rows[0]
+    _active_session_id["id"] = sid
+    _q("UPDATE chat_sessions SET updated_at=? WHERE id=?", (time.time(), sid))
+    recent = mem_recent_turns(8)
+    chat_memory[:] = [{"role": "system", "content": build_system_prompt()}] + recent
+    try:
+        memory_manager.clear_persona_turns("jarvis")
+        for t in recent:
+            memory_manager.add_turn("jarvis", t["role"], t["content"], session_id=sid)
+    except Exception:
+        pass
+    if push_ui:
+        push_session_log(sid)
+        push_chat_sessions()
+    return True, {"id": sid, "day_key": dkey, "title": title}
+
+
+def clear_current_chat(push_ui=True):
+    sid = current_chat_session_id()
+    if sid:
+        _q("DELETE FROM turns WHERE session_id=?", (sid,))
+        _q("UPDATE chat_sessions SET updated_at=? WHERE id=?", (time.time(), sid))
+    chat_memory[:] = [{"role": "system", "content": build_system_prompt()}]
+    try:
+        memory_manager.clear_persona_turns("jarvis")
+    except Exception:
+        pass
+    if push_ui:
+        ui_eval("if (typeof clearChatLog === 'function') clearChatLog();")
+        push_chat_sessions()
+        push_memory()
+
+
+def export_chat_to_document(filepath=None):
+    """Write the real active chat session turns to a .txt file in Documents (or specified path)."""
+    sid = current_chat_session_id()
+    turns = get_session_turns(sid, limit=500)
+    if not turns:
+        turns = [
+            {"ts": time.time(), "role": m["role"], "content": m["content"]}
+            for m in chat_memory[1:]
+            if m.get("content")
+        ]
+    lines = []
+    for t in turns:
+        ts_str = datetime.datetime.fromtimestamp(t.get("ts") or time.time()).strftime("%Y-%m-%d %H:%M")
+        who = "You" if t.get("role") == "user" else "JARVIS"
+        lines.append(f"[{ts_str}] {who}: {t.get('content', '')}")
+    body = "\n".join(lines).strip() or "(No chat messages in this session yet.)"
+
+    if not filepath:
+        docs = user_folder("Documents") or HOME
+        day_str = _today_key()
+        candidate = os.path.join(docs, f"jarvis_chat_{day_str}.txt")
+        if os.path.exists(candidate):
+            idx = 2
+            while os.path.exists(os.path.join(docs, f"jarvis_chat_{day_str}_{idx}.txt")):
+                idx += 1
+            candidate = os.path.join(docs, f"jarvis_chat_{day_str}_{idx}.txt")
+        filepath = candidate
+
+    res = tool_registry.execute_tool("jarvis", "write_file", {"filepath": filepath, "content": body + "\n"})
+    if res.get("status") == "success":
+        saved = res.get("filepath") or filepath
+        _last_created_file.update({"path": saved, "folder": os.path.dirname(saved), "content": body})
+        return True, saved, len(turns)
+    return False, res.get("message") or "Could not save chat file.", len(turns)
+
+
 def mem_add_turn(role, content):
-    _q("INSERT INTO turns(ts, role, content) VALUES (?,?,?)", (time.time(), role, content))
+    if _db is None:
+        return
+    sid = current_chat_session_id() or get_or_continue_today_session()
+    now = time.time()
+    _q("INSERT INTO turns(ts, role, content, session_id) VALUES (?,?,?,?)", (now, role, content, sid))
+    _q("UPDATE chat_sessions SET updated_at=? WHERE id=?", (now, sid))
+    if role == "user" and content and not ollama_service.is_corrupt_memory_text(content):
+        row = _q("SELECT title FROM chat_sessions WHERE id=?", (sid,), fetch=True)
+        if row and (row[0][0].startswith("Chat — ") or row[0][0].startswith("New Chat #")):
+            clean_title = " ".join(content.strip().split())
+            if len(clean_title) > 42:
+                clean_title = clean_title[:39].rstrip() + "..."
+            if clean_title:
+                _q("UPDATE chat_sessions SET title=? WHERE id=?", (clean_title, sid))
+    try:
+        memory_manager.add_turn("jarvis", role, content, session_id=sid)
+    except Exception:
+        pass
 
 
 def mem_log_action(result):
@@ -4218,9 +4737,19 @@ def mem_count():
 
 
 def mem_clear_all():
-    for table in ("turns", "actions", "facts", "meta"):
+    for table in ("turns", "actions", "facts", "meta", "chat_sessions"):
         _q(f"DELETE FROM {table}")
+    mem_meta_set("daily_chat_reset_v1", "1")
+    try:
+        memory_manager.clear_persona_turns("jarvis")
+        memory_manager.clear_persona_facts("jarvis")
+    except Exception:
+        pass
+    _active_session_id["id"] = ""
+    get_or_continue_today_session()
     chat_memory[:] = [{"role": "system", "content": build_system_prompt()}]
+    ui_eval("if (typeof clearChatLog === 'function') clearChatLog();")
+    push_chat_sessions()
 
 
 def mem_actions(since_ts, until_ts=None, limit=12):
@@ -4232,7 +4761,11 @@ def mem_actions(since_ts, until_ts=None, limit=12):
 
 
 def mem_recent_turns(n=6):
-    rows = _q("SELECT role, content FROM turns ORDER BY id DESC LIMIT ?", (n * 3,), fetch=True)
+    sid = current_chat_session_id()
+    if sid:
+        rows = _q("SELECT role, content FROM turns WHERE session_id=? ORDER BY id DESC LIMIT ?", (sid, n * 3), fetch=True)
+    else:
+        rows = _q("SELECT role, content FROM turns ORDER BY id DESC LIMIT ?", (n * 3,), fetch=True)
     turns = [
         {"role": r, "content": c}
         for r, c in reversed(rows)
@@ -4269,13 +4802,31 @@ def refresh_system_prompt():
 
 
 def bootstrap_memory():
-    """On startup: reload what happened before and scrub any corrupted summary artifacts."""
+    """On startup: perform one-time clean reset of legacy chat history, then continue today's
+    daily chat session (or create a fresh session for the new day)."""
     mem_init()
+    if mem_meta_get("daily_chat_reset_v1") != "1":
+        for table in ("turns", "actions", "facts", "meta", "chat_sessions"):
+            _q(f"DELETE FROM {table}")
+        mem_meta_set("daily_chat_reset_v1", "1")
+        try:
+            memory_manager.clear_persona_turns("jarvis")
+            memory_manager.clear_persona_facts("jarvis")
+        except Exception:
+            pass
     stored_sum = mem_meta_get("summary")
     if stored_sum and ollama_service.is_corrupt_memory_text(stored_sum):
         mem_meta_set("summary", "")
     _load_persisted_browser_search()
-    chat_memory[:] = [{"role": "system", "content": build_system_prompt()}] + mem_recent_turns(6)
+    sid = get_or_continue_today_session()
+    recent = mem_recent_turns(8)
+    chat_memory[:] = [{"role": "system", "content": build_system_prompt()}] + recent
+    try:
+        memory_manager.clear_persona_turns("jarvis")
+        for t in recent:
+            memory_manager.add_turn("jarvis", t["role"], t["content"], session_id=sid)
+    except Exception:
+        pass
 
 
 def push_memory():
@@ -4610,33 +5161,31 @@ def handle_voice_command(window, norm, command):
     if (tokens & theme_words) and not explicit_voice_change:
         return False
 
-    voice_words = {"voice", "voices", "accent", "speak", "speech", "sound", "talk", "tone", "gender"}
-    has_voice_word = bool(voice_words & tokens)
+    diagnostic_words = {"issue", "problem", "error", "broken", "working", "bug", "fix", "test", "manager", "synthesis"}
     explicit_model_names = set(VOICE_MODELS.keys()) | {"kusal"}
     has_explicit_model = bool(explicit_model_names & tokens)
+    if (tokens & diagnostic_words) and not (has_explicit_model and explicit_voice_change):
+        return False
+
+    voice_words = {"voice", "voices", "accent", "speech", "gender"}
+    has_voice_word = bool(voice_words & tokens)
     also_alias = any(w in VOICE_MODELS or w in VOICE_ALIASES for w in words)
-    verbs = {"change", "switch", "use", "turn", "set", "make", "give", "pick", "go"}
+    verbs = {"change", "switch", "use", "set", "make", "give", "pick", "choose", "select", "go"}
     has_verb = bool(verbs & set(words[:5]))
 
     is_search = bool({"search", "google", "youtube", "play"} & tokens)
     if is_search:
         return False
 
-    # Generic adjectives ("default", "deep", "casual", "male", "female") require a voice keyword
-    # so phrases like "change it into default" fall through cleanly to theme/color handling.
-    if not has_voice_word and not has_explicit_model:
-        return False
-    if not has_voice_word and not also_alias:
-        return False
-    if has_voice_word or has_verb:
-        pass
-    elif len(words) == 1 and also_alias:
-        pass
-    else:
-        return False
-
     download = bool(tokens & {"download", "fetch", "get", "install", "grab"})
-    list_request = bool(tokens & {"list", "what", "which", "show", "available"}) and has_voice_word
+    list_request = bool(tokens & {"list", "show", "available", "options"}) and has_voice_word
+
+    # Mentioning a voice is not by itself a request to change one. This keeps
+    # diagnostic questions and volume commands in the normal assistant pipeline.
+    if not has_voice_word and not (len(words) == 1 and has_explicit_model):
+        return False
+    if not has_verb and not download and not list_request:
+        return False
 
     if list_request and not also_alias:
         lines = []
@@ -4670,32 +5219,39 @@ def handle_voice_command(window, norm, command):
             respond(window, "Which voice? Try male (ryan), female (lessac), joe, libritts, or say list voices.", "Listening...")
         return True
 
-    auto_download = True
-    ok, msg = set_voice(requested, download_if_missing=auto_download, window=window)
+    ok, msg = set_voice(requested, download_if_missing=download, window=window)
     respond(window, msg, "Standby")
     return True
 
 
 def handle_personality_command(window, norm):
-    """buddy / jarvis mode toggle + companion switch."""
+    """Switch AI modes: jarvis / buddy / coder / study / fast."""
     words = norm.split()
     tokens = set(words)
     joined = " " + norm + " "
 
     buddy_tokens = {"buddy", "friend", "pal", "companion", "chill", "casual", "friendly", "mate"}
     jarvis_tokens = {"jarvis", "pro", "professional", "assistant", "formal", "work", "butler", "tony", "original", "normal", "smart"}
+    coder_tokens = {"coder", "coding", "code", "developer", "dev", "engineer", "programming"}
+    study_tokens = {"study", "tutor", "learning", "learn", "teacher", "dsa", "explain"}
+    fast_tokens = {"fast", "quick", "concise", "brief", "speed"}
 
-    if (tokens & {"color", "colour", "colors", "colours", "theme"}) and not (tokens & {"buddy", "personality", "persona"}):
+    if (tokens & {"color", "colour", "colors", "colours", "theme"}) and not (tokens & {"buddy", "personality", "persona", "coder", "study", "fast"}):
         return False
     if _last_control_context.get("topic") == "theme" and (tokens & set(COLOR_ALIASES)) and not (tokens & {"buddy", "personality", "persona", "mode"}):
         return False
 
-    # "jarvis" / "friend" alone is praise or small talk ("Good Jarvis?"), not a
-    # command — only switch when there is an imperative or a mode word.
     imperative = bool({"be", "act", "switch", "change", "turn", "set", "go", "become",
-                       "stay", "keep", "sound", "talk", "mode"} & tokens)
+                       "stay", "keep", "sound", "talk", "mode", "enable", "start", "use"} & tokens)
+    has_mode_word = "mode" in tokens
     mode = None
-    if buddy_tokens & tokens and (imperative or len(words) == 1):
+    if coder_tokens & tokens and has_mode_word and imperative:
+        mode = "coder"
+    elif study_tokens & tokens and has_mode_word and imperative:
+        mode = "study"
+    elif fast_tokens & tokens and has_mode_word and imperative:
+        mode = "fast"
+    elif buddy_tokens & tokens and (imperative or len(words) == 1):
         mode = "buddy"
     elif jarvis_tokens & tokens and (imperative or len(words) == 1):
         mode = "jarvis"
@@ -4707,7 +5263,7 @@ def handle_personality_command(window, norm):
         if p in joined or p in norm:
             mode = "buddy"
     be_pro_phrases = ["be professional", "be formal", "be jarvis", "be the butler",
-                      "switch back to jarvis", "act like jarvis", "be an assistant"]
+                      "switch back to jarvis", "act like jarvis", "be an assistant", "normal mode"]
     for p in be_pro_phrases:
         if p in joined or p in norm:
             mode = "jarvis"
@@ -4718,6 +5274,12 @@ def handle_personality_command(window, norm):
     refresh_system_prompt()
     if mode == "buddy":
         respond(window, msg + " Now let's chat — what's up?", "Standby")
+    elif mode == "coder":
+        respond(window, msg + " Ready for code, debugging, and Linux work.", "Standby")
+    elif mode == "study":
+        respond(window, msg + " Ready to explain concepts step by step.", "Standby")
+    elif mode == "fast":
+        respond(window, msg + " Short and direct replies enabled.", "Standby")
     else:
         respond(window, msg + " Ready when you are.", "Standby")
     return True
@@ -5327,6 +5889,24 @@ def handle_shell_command(window, command):
 
 
 _mic_muted = {"on": os.environ.get("JARVIS_CHAT_ONLY", "0").strip().lower() in ("1", "true", "yes", "on")}
+_CHAT_TURN_ACTIVE = threading.Event()
+_CHAT_TURN_STATE_LOCK = threading.Lock()
+_CHAT_TURN_COUNT = 0
+
+
+def _begin_chat_turn():
+    global _CHAT_TURN_COUNT
+    with _CHAT_TURN_STATE_LOCK:
+        _CHAT_TURN_COUNT += 1
+        _CHAT_TURN_ACTIVE.set()
+
+
+def _end_chat_turn():
+    global _CHAT_TURN_COUNT
+    with _CHAT_TURN_STATE_LOCK:
+        _CHAT_TURN_COUNT = max(0, _CHAT_TURN_COUNT - 1)
+        if not _CHAT_TURN_COUNT:
+            _CHAT_TURN_ACTIVE.clear()
 
 
 def is_mic_muted():
@@ -5368,7 +5948,195 @@ _LANG_SWITCH_RE = re.compile(
 )
 _runtime_stt_language = {"lang": WHISPER_LANGUAGE}
 _last_stt_language = {"lang": None, "prob": 0.0}
+_last_stt_meta = {"avg_logprob": 0.0, "no_speech_prob": 0.0}
 _preferred_reply_language = {"lang": None}
+
+_quiet_mode = {"on": False}
+_compact_mode = {"on": False}
+
+
+def quiet_mode_on():
+    return bool(_quiet_mode["on"])
+
+
+def set_quiet_mode(enabled, persist=True):
+    _quiet_mode["on"] = bool(enabled)
+    if enabled:
+        voice_manager.stop_speech()
+    if persist:
+        cfg = _read_json(CONFIG_PATH, {})
+        cfg["quiet_mode"] = bool(enabled)
+        _write_json(CONFIG_PATH, cfg)
+    ui_eval(f"if (typeof setQuietState === 'function') setQuietState({json.dumps(bool(enabled))});")
+    return bool(_quiet_mode["on"])
+
+
+def compact_mode_on():
+    return bool(_compact_mode["on"])
+
+
+def set_compact_mode(enabled, persist=True):
+    _compact_mode["on"] = bool(enabled)
+    if persist:
+        cfg = _read_json(CONFIG_PATH, {})
+        cfg["compact_mode"] = bool(enabled)
+        _write_json(CONFIG_PATH, cfg)
+    ui_eval(f"if (typeof setCompactState === 'function') setCompactState({json.dumps(bool(enabled))});")
+    return bool(_compact_mode["on"])
+
+
+_NEW_CHAT_RE = re.compile(
+    r"^(?:(?:hey\s+jarvis|jarvis|please|can\s+you|could\s+you|just)\s+)*"
+    r"(?:create|start|open|make|begin|launch)\s+(?:a\s+|an\s+|the\s+)?(?:new|fresh)\s+(?:chat|conversation|session)\s*$"
+    r"|^(?:(?:hey\s+jarvis|jarvis)\s+)?(?:new\s+chat|new\s+conversation)\s*$",
+    re.I,
+)
+_CLEAR_CHAT_RE = re.compile(
+    r"^(?:(?:hey\s+jarvis|jarvis|please|can\s+you|could\s+you|just)\s+)*"
+    r"(?:clear|wipe|erase|reset|delete)\s+(?:the\s+|this\s+|all\s+|my\s+|entire\s+)?(?:chat|chats|chat\s+history|conversation|conversation\s+history|messages)\s*(?:completely|first|now|please)?\s*$",
+    re.I,
+)
+_EXPORT_CHAT_RE = re.compile(
+    r"(?:\b(?:save|store|export|write|put|copy|keep)\b.*\b(?:entire\s+|whole\s+|full\s+|all\s+)?(?:chat(?:\s+history)?|conversation)\b.*\b(?:text\s+file|txt|document|doc|file)\b"
+    r"|\b(?:save|store|export)\s+(?:the\s+|this\s+|entire\s+)?(?:chat(?:\s+history)?|conversation)\b)",
+    re.I,
+)
+_LIST_CHATS_RE = re.compile(
+    r"^(?:(?:hey\s+jarvis|jarvis|please|can\s+you|show|list)\s+)*(?:chat\s+history|daily\s+chats|saved\s+chats|my\s+chats|past\s+chats)\b",
+    re.I,
+)
+_SWITCH_DAY_CHAT_RE = re.compile(
+    r"^(?:(?:hey\s+jarvis|jarvis|please|can\s+you)\s+)*(?:open|continue|resume|load|show)\s+(today|yesterday)(?:'s)?\s+(?:chat|conversation)\s*$",
+    re.I,
+)
+
+
+def handle_chat_session_command(window, norm, command):
+    """Handle daily chat history, 'create new chat', 'clear chat history', and chat export."""
+    raw = (command or "").strip()
+    if _NEW_CHAT_RE.match(norm or "") or _NEW_CHAT_RE.match(raw):
+        sid = create_chat_session(day_key=_today_key(), switch=True, push_ui=True)
+        respond(window, f"New chat created for today. Ready when you are.", "Standby", log=False)
+        return True
+
+    if _CLEAR_CHAT_RE.match(norm or "") or _CLEAR_CHAT_RE.match(raw):
+        tokens = set((norm or "").split())
+        if tokens & {"all", "history", "completely", "entire"}:
+            mem_clear_all()
+            respond(window, "Chat history completely cleared. Starting a fresh chat for today.", "Standby", log=False)
+        else:
+            clear_current_chat(push_ui=True)
+            respond(window, "Current chat cleared.", "Standby", log=False)
+        return True
+
+    if _EXPORT_CHAT_RE.search(raw) or _EXPORT_CHAT_RE.search(norm or ""):
+        custom_path = None
+        m_named = _NAMED_FILE_RE.search(raw) or _EXPLICIT_EXT_FILE_RE.search(raw)
+        if m_named:
+            custom_path = _resolve_target_file_path(raw)
+        ok, path_or_err, count = export_chat_to_document(filepath=custom_path)
+        if ok:
+            msg = f"Saved this chat ({count} messages) to {path_or_err}."
+        else:
+            msg = f"I couldn't save the chat file: {path_or_err}"
+        _append_conversation_turn(raw, msg)
+        respond(window, msg, "Standby")
+        return True
+
+    if _SWITCH_DAY_CHAT_RE.match(norm or ""):
+        which = _SWITCH_DAY_CHAT_RE.match(norm or "").group(1).lower()
+        target_date = datetime.date.today() if which == "today" else (datetime.date.today() - datetime.timedelta(days=1))
+        dkey = target_date.strftime("%Y-%m-%d")
+        matches = [s for s in list_chat_sessions(50) if s["day_key"] == dkey]
+        if not matches:
+            respond(window, f"There is no saved chat for {which} yet.", "Standby", log=False)
+            return True
+        switch_chat_session(matches[0]["id"], push_ui=True)
+        respond(window, f"Loaded {which}'s chat ({matches[0]['turn_count']} messages). You can continue from here.", "Standby", log=False)
+        return True
+
+    if _LIST_CHATS_RE.match(norm or ""):
+        sessions = list_chat_sessions(20)
+        if not sessions:
+            respond(window, "No saved daily chats yet.", "Standby", log=False)
+            return True
+        lines = [f"[{s['day_label']}] {s['title']} ({s['turn_count']} msgs)" for s in sessions[:10]]
+        ui_message(window, "jarvis", "Daily Chats:\n" + "\n".join(lines))
+        respond(window, f"You have {len(sessions)} saved daily chats. Opening the chat list.", "Standby", log=False)
+        return True
+
+    return False
+
+
+_QUIET_ON_RE = re.compile(
+    r"^(?:(?:hey\s+jarvis|jarvis|please|can\s+you)\s+)*(?:(?:enable|turn\s+on|switch\s+to|use)\s+)?(?:quiet|silent)\s+mode(?:\s+on)?$|^(?:mute|silence)\s+(?:your\s+)?(?:voice|speech|tts|audio)$",
+    re.I,
+)
+_QUIET_OFF_RE = re.compile(
+    r"^(?:(?:hey\s+jarvis|jarvis|please|can\s+you)\s+)*(?:(?:disable|turn\s+off|exit)\s+)?(?:quiet|silent)\s+mode\s+off$|^(?:unmute\s+(?:your\s+)?(?:voice|speech|tts|audio)|speak\s+again|voice\s+output\s+on)$",
+    re.I,
+)
+_COMPACT_ON_RE = re.compile(
+    r"^(?:(?:hey\s+jarvis|jarvis|please|can\s+you)\s+)*(?:(?:enable|turn\s+on|switch\s+to|make\s+it|go)\s+)?(?:compact|mini)(?:\s+hud|\s+mode|\s+view)?(?:\s+on)?$",
+    re.I,
+)
+_COMPACT_OFF_RE = re.compile(
+    r"^(?:(?:hey\s+jarvis|jarvis|please|can\s+you)\s+)*(?:(?:disable|turn\s+off|exit)\s+(?:compact|mini)(?:\s+hud|\s+mode|\s+view)?|(?:full|expanded)\s+(?:hud|view)|compact\s+mode\s+off)$",
+    re.I,
+)
+
+
+def handle_mode_command(window, norm):
+    """Handle operational UI/audio modes: quiet mode & compact HUD mode."""
+    if _QUIET_ON_RE.match(norm or ""):
+        set_quiet_mode(True)
+        respond(window, "Quiet mode enabled. Replies will appear in text without spoken audio.", "Standby", log=False)
+        return True
+    if _QUIET_OFF_RE.match(norm or ""):
+        set_quiet_mode(False)
+        respond(window, "Voice output restored.", "Standby", log=False)
+        return True
+    if _COMPACT_ON_RE.match(norm or ""):
+        set_compact_mode(True)
+        respond(window, "Compact HUD mode enabled.", "Standby", log=False)
+        return True
+    if _COMPACT_OFF_RE.match(norm or ""):
+        set_compact_mode(False)
+        respond(window, "Expanded HUD mode restored.", "Standby", log=False)
+        return True
+    return False
+
+
+_AUDIO_DIAG_RE = re.compile(
+    r"^(?:(?:hey\s+jarvis|jarvis|please)\s+)*(?:i\s+can'?t\s+hear\s+you(?:\s+can\s+you)?|can'?t\s+hear\s+you|no\s+sound|your\s+voice\s+(?:is\s+)?not\s+working(?:\s+properly)?)\??$",
+    re.I,
+)
+
+
+def handle_audio_diagnostic(window, norm):
+    """Give a real diagnostic response instead of LLM hallucinating 'I am a text-based AI'."""
+    if not _AUDIO_DIAG_RE.match(norm or ""):
+        return False
+    if quiet_mode_on():
+        set_quiet_mode(False)
+        respond(window, f"Quiet mode was on, so I turned voice output back on using {current_voice()}. Can you hear me now?", "Standby", log=False)
+        return True
+    piper_bin = voice_manager.find_piper_binary()
+    v_ok = voice_available(current_voice())
+    players = [p for p in ("aplay", "paplay", "pw-play") if shutil.which(p)]
+    if piper_bin and v_ok and players:
+        msg = f"Audio output is active with Piper voice {current_voice()} via {players[0]}. Checking speaker output now."
+    else:
+        missing = []
+        if not piper_bin:
+            missing.append("piper binary")
+        if not v_ok:
+            missing.append(f"voice model {current_voice()}")
+        if not players:
+            missing.append("audio player (aplay/paplay/pw-play)")
+        msg = "Audio check found missing components: " + ", ".join(missing) + "."
+    respond(window, msg, "Standby", log=False)
+    return True
 
 
 def handle_language_command(window, norm):
@@ -5403,6 +6171,49 @@ class Api:
     def set_theme(self, name):
         if name in COLORS:
             apply_theme(name, persist=True, push=False)
+
+    def toggle_quiet_mode(self):
+        enabled = set_quiet_mode(not quiet_mode_on())
+        if WINDOW is not None:
+            ui_message(WINDOW, "jarvis", "Quiet mode ON (text-only output)." if enabled else "Quiet mode OFF (voice output active).")
+        return enabled
+
+    def toggle_compact_mode(self):
+        enabled = set_compact_mode(not compact_mode_on())
+        return enabled
+
+    def set_mode(self, mode_name):
+        m = (mode_name or "").strip().lower()
+        if m in PERSONALITY_MODES:
+            ok, msg = set_personality(m)
+            refresh_system_prompt()
+            if WINDOW is not None:
+                ui_message(WINDOW, "jarvis", msg)
+            return ok
+        return False
+
+    def new_chat(self):
+        sid = create_chat_session(day_key=_today_key(), switch=True, push_ui=True)
+        if WINDOW is not None:
+            ui_message(WINDOW, "jarvis", "New chat created for today.")
+        return sid
+
+    def switch_chat(self, session_id):
+        ok, info = switch_chat_session(session_id, push_ui=True)
+        return bool(ok)
+
+    def clear_chat(self, all_days=False):
+        if all_days:
+            mem_clear_all()
+        else:
+            clear_current_chat(push_ui=True)
+        return True
+
+    def export_chat(self):
+        ok, path_or_err, count = export_chat_to_document()
+        if WINDOW is not None:
+            ui_message(WINDOW, "jarvis", f"Saved chat ({count} messages) to {path_or_err}." if ok else f"Save failed: {path_or_err}")
+        return {"ok": ok, "path": path_or_err, "count": count}
 
     def toggle_call_mode(self):
         enabled = set_call_mode(not call_mode_on())
@@ -5458,16 +6269,24 @@ class Api:
     def submit_text(self, text):
         text = (text or "").strip()
         if text and WINDOW is not None:
+            _begin_chat_turn()
             voice_manager.stop_speech()
             def _run_text():
-                process_command(text, WINDOW, source="chat")
-                ui_status(
-                    WINDOW,
-                    "Dictating (Human Speed)..." if typing_mode_on() else (
-                        "Listening (Live Call)..." if call_mode_on() else "Standby"
-                    ),
-                )
-            threading.Thread(target=_run_text, daemon=True).start()
+                try:
+                    process_command(text, WINDOW, source="chat")
+                    ui_status(
+                        WINDOW,
+                        "Dictating (Human Speed)..." if typing_mode_on() else (
+                            "Listening (Live Call)..." if call_mode_on() else "Standby"
+                        ),
+                    )
+                finally:
+                    _end_chat_turn()
+            try:
+                threading.Thread(target=_run_text, daemon=True).start()
+            except Exception:
+                _end_chat_turn()
+                raise
 
     def switch_persona(self, persona_id):
         return switch_persona_handler(persona_id)
@@ -5483,20 +6302,28 @@ class Api:
         text = (text or "").strip()
         if not text:
             return
+        _begin_chat_turn()
         voice_manager.stop_speech()
         def _run_persona():
-            pid = persona_id.lower().strip()
-            outcome = ollama_service.respond_with_tools(pid, text, confirm_cb=_ui_confirm_cb)
-            reply = outcome.get("reply") or ""
-            if WINDOW is not None:
-                try:
-                    if outcome.get("tool_result"):
-                        WINDOW.evaluate_js(f"if (typeof receiveToolResult === 'function') receiveToolResult({json.dumps(outcome.get('tool'))}, {json.dumps(outcome.get('tool_result'))});")
-                    WINDOW.evaluate_js(f"if (typeof receivePersonaResponse === 'function') receivePersonaResponse({json.dumps(reply)});")
-                except Exception as e:
-                    print(f"Persona response JS error: {e}")
-            voice_manager.synthesize_and_play(reply, persona_id=pid)
-        threading.Thread(target=_run_persona, daemon=True).start()
+            try:
+                pid = persona_id.lower().strip()
+                outcome = ollama_service.respond_with_tools(pid, text, confirm_cb=_ui_confirm_cb)
+                reply = outcome.get("reply") or ""
+                if WINDOW is not None:
+                    try:
+                        if outcome.get("tool_result"):
+                            WINDOW.evaluate_js(f"if (typeof receiveToolResult === 'function') receiveToolResult({json.dumps(outcome.get('tool'))}, {json.dumps(outcome.get('tool_result'))});")
+                        WINDOW.evaluate_js(f"if (typeof receivePersonaResponse === 'function') receivePersonaResponse({json.dumps(reply)});")
+                    except Exception as e:
+                        print(f"Persona response JS error: {e}")
+                voice_manager.synthesize_and_play(reply, persona_id=pid)
+            finally:
+                _end_chat_turn()
+        try:
+            threading.Thread(target=_run_persona, daemon=True).start()
+        except Exception:
+            _end_chat_turn()
+            raise
 
     def execute_tool(self, persona_id, tool_name, args=None):
         def _run_tool():
@@ -5567,17 +6394,24 @@ def ui_init(window):
     name = cfg.get("theme", "gold")
     apply_theme(name if name in COLORS else "gold", persist=False)
     v = cfg.get("voice")
-    if v in VOICE_MODELS and voice_available(v):
+    if v == "libritts" and voice_available("ryan"):
+        set_voice("ryan", persist=True)
+    elif v in VOICE_MODELS and voice_available(v):
         set_voice(v, persist=False)
     p = cfg.get("personality")
     if p in PERSONALITY_MODES:
         set_personality(p, persist=False)
+    set_quiet_mode(bool(cfg.get("quiet_mode", False)), persist=False)
+    set_compact_mode(bool(cfg.get("compact_mode", False)), persist=False)
     refresh_system_prompt()
     network_permission.set_offline_lock(access_level() != "FULL")
     ui_eval(f"if (typeof setCallState === 'function') setCallState({json.dumps(call_mode_on())});")
     ui_eval(f"if (typeof setSkydiveState === 'function') setSkydiveState({json.dumps(skydive_watch_on())});")
+    ui_eval(f"if (typeof setModeState === 'function') setModeState({json.dumps(current_personality())});")
     push_access()
     push_memory()
+    push_session_log()
+    push_chat_sessions()
     ui_eval(
         f"setPersona({json.dumps(persona_manager.get_active_persona().name)}); "
         f"setModel({json.dumps(OLLAMA_MODEL)}); "
@@ -5743,6 +6577,15 @@ def _process_command(command, window, source="voice"):
         return
 
     if handle_language_command(window, norm):
+        return
+
+    if handle_chat_session_command(window, norm, command):
+        return
+
+    if handle_mode_command(window, norm):
+        return
+
+    if handle_audio_diagnostic(window, norm):
         return
 
     # 0b) typing / dictation activation & one-shot typing
@@ -6133,11 +6976,11 @@ def normalize_audio_for_stt(audio_input):
         arr, _ = _highpass_85hz(arr)
     arr = arr - float(np.mean(arr))
     rms = float(np.sqrt(np.mean(arr ** 2)))
-    peak = float(np.max(np.abs(arr)))
-    if rms > 0.006 and peak > 0.018 and peak < 0.65:
-        gain = min(12.0, 0.65 / peak)
-        arr = np.clip(arr * gain, -1.0, 1.0)
-    return arr
+    peak_995 = float(np.percentile(np.abs(arr), 99.5)) if arr.size >= 200 else float(np.max(np.abs(arr)))
+    if rms > 0.006 and peak_995 > 0.018 and peak_995 < 0.65:
+        gain = min(12.0, 0.65 / peak_995)
+        arr = arr * gain
+    return np.clip(arr, -1.0, 1.0)
 
 
 def transcribe_audio(whisper_model, audio_input, beam_size=None):
@@ -6176,16 +7019,63 @@ def transcribe_audio(whisper_model, audio_input, beam_size=None):
                 raise
     else:
         segments, info = whisper_model.transcribe(norm_audio, **kwargs)
-    _last_stt_language["lang"] = getattr(info, "language", None)
-    _last_stt_language["prob"] = float(getattr(info, "language_probability", 0.0) or 0.0)
-    parts = []
-    for seg in segments:
-        no_sp = getattr(seg, "no_speech_prob", 0.0)
-        avg_lp = getattr(seg, "avg_logprob", 0.0)
-        if no_sp > 0.65 or avg_lp < -0.95 or (no_sp >= 0.45 and avg_lp < -0.80):
-            continue
-        parts.append(seg.text)
-    return _strip_hallucination("".join(parts))
+    segments = list(segments)
+    detected_lang = getattr(info, "language", None)
+    detected_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
+    _expected_auto_langs = {"en", "ta", "hi", "ml", "te", "kn", "es", "fr", "de", "pt", "it"}
+
+    def _kept_segments(items):
+        return [
+            seg
+            for seg in items
+            if getattr(seg, "no_speech_prob", 0.0) <= 0.62
+            and getattr(seg, "avg_logprob", 0.0) >= -0.92
+            and not (
+                getattr(seg, "no_speech_prob", 0.0) >= 0.42
+                and getattr(seg, "avg_logprob", 0.0) < -0.78
+            )
+        ]
+
+    def _join_confident_segments(items):
+        return "".join(seg.text for seg in _kept_segments(items))
+
+    kept = _kept_segments(segments)
+    transcript = "".join(seg.text for seg in kept)
+    unexpected_lang = bool(detected_lang and detected_lang not in _expected_auto_langs)
+    low_conf_non_en = bool(
+        pref_lang is None
+        and detected_lang
+        and detected_lang != "en"
+        and (
+            (unexpected_lang and detected_prob < 0.92)
+            or (0.0 < detected_prob <= 0.75)
+        )
+    )
+    if low_conf_non_en:
+        retry_kwargs = dict(kwargs, language="en")
+        retry_segments, retry_info = whisper_model.transcribe(norm_audio, **retry_kwargs)
+        retry_segments = list(retry_segments)
+        retry_kept = _kept_segments(retry_segments)
+        retry_text = "".join(seg.text for seg in retry_kept)
+        if retry_text.strip():
+            detected_lang = getattr(retry_info, "language", "en") or "en"
+            detected_prob = float(getattr(retry_info, "language_probability", 1.0) or 1.0)
+            kept = retry_kept
+            transcript = retry_text
+        elif unexpected_lang:
+            # Drop unexpected hallucinated script (e.g. Arabic static burst) when English retry yields nothing
+            transcript = ""
+            kept = []
+
+    _last_stt_language["lang"] = detected_lang
+    _last_stt_language["prob"] = detected_prob
+    if kept:
+        _last_stt_meta["avg_logprob"] = sum(float(getattr(s, "avg_logprob", 0.0) or 0.0) for s in kept) / len(kept)
+        _last_stt_meta["no_speech_prob"] = sum(float(getattr(s, "no_speech_prob", 0.0) or 0.0) for s in kept) / len(kept)
+    else:
+        _last_stt_meta["avg_logprob"] = -1.0
+        _last_stt_meta["no_speech_prob"] = 1.0
+    return _strip_hallucination(transcript)
 
 
 _WAKE_ANY_RE = re.compile(
@@ -6259,6 +7149,8 @@ def _start_barge_in_watcher(mic_stream, noise_est):
         was_speaking = False
         hp_state = None
         while not stop_ev.is_set():
+            if _CHAT_TURN_ACTIVE.is_set():
+                return
             speaking = voice_manager.is_speaking()
             if not speaking:
                 if was_speaking:
@@ -6393,6 +7285,9 @@ def run_jarvis_backend(window):
     noise_est = float(MIN_SPEECH_RMS)
     while True:
         try:
+            if _CHAT_TURN_ACTIVE.is_set():
+                time.sleep(0.05)
+                continue
             if _VOICE_ENROLLING.is_set():
                 time.sleep(0.1)
                 continue
@@ -6406,6 +7301,10 @@ def run_jarvis_backend(window):
                     time.sleep(0.15)
                     continue
                 raw_chunk = mic_stream.read(CHUNK, exception_on_overflow=False)
+                if _CHAT_TURN_ACTIVE.is_set():
+                    flush_mic(mic_stream)
+                    wake_tail.clear()
+                    continue
                 wake_tail.append(raw_chunk)
                 audio_data = np.frombuffer(raw_chunk, dtype=np.int16)
                 chunk_rms, _ = _chunk_rms_filtered(raw_chunk)
@@ -6484,6 +7383,8 @@ def run_jarvis_backend(window):
             turn = 0
             started_in_call = bool(live_call)
             while True:
+                if _CHAT_TURN_ACTIVE.is_set():
+                    break
                 if is_mic_muted() and not typing_mode_on():
                     break
                 if started_in_call and not call_mode_on() and not typing_mode_on():
@@ -6510,6 +7411,9 @@ def run_jarvis_backend(window):
                     initial_frames=seed_frames,
                 )
                 seed_frames = None
+                if _CHAT_TURN_ACTIVE.is_set():
+                    flush_mic(mic_stream)
+                    break
                 if audio_input is None:
                     retry_count = 0
                     if call_mode_on():
@@ -6540,6 +7444,22 @@ def run_jarvis_backend(window):
                     elif is_wake_phrase(command):
                         command = "hey jarvis"
                 print(f"You said: {command!r}")
+
+                if (
+                    call_mode_on()
+                    and not typing_mode_on()
+                    and command
+                    and len(normalize(command).split()) <= 2
+                    and not is_wake_phrase(command)
+                    and (
+                        _last_stt_meta.get("avg_logprob", 0.0) < -0.68
+                        or _last_stt_meta.get("no_speech_prob", 0.0) > 0.40
+                    )
+                ):
+                    print(f"Ignored low-confidence short noise in Call Mode: {command!r}")
+                    flush_mic(mic_stream)
+                    ui_status(window, "Listening (Live Call)...")
+                    continue
 
                 if command and _is_tts_echo(command, interrupted=was_barge_in):
                     print(f"Ignored TTS echo: {command!r}")
@@ -6622,6 +7542,11 @@ def run_jarvis_backend(window):
                         "Listening (Live Call)..." if call_mode_on() else "Listening for next command..."
                     ),
                 )
+
+            if _CHAT_TURN_ACTIVE.is_set():
+                flush_mic(mic_stream)
+                _VOICE_SESSION.set_state("idle")
+                continue
 
             # Clear the wake-word model's internal buffer and stale mic audio so
             # the tail of the session can't immediately re-trigger it.

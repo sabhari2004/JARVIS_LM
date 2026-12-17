@@ -6,6 +6,7 @@ Provides private SQLite-backed conversation histories and facts per persona.
 
 import os
 import time
+import datetime
 import sqlite3
 import threading
 from typing import List, Dict, Any, Optional
@@ -78,6 +79,16 @@ def init_db(db_path: str = DB_PATH) -> None:
                 category TEXT,
                 key TEXT UNIQUE,
                 value TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS chat_sessions (
+                id TEXT PRIMARY KEY,
+                persona_id TEXT DEFAULT 'jarvis',
+                day_key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                summary TEXT DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS meta (
@@ -156,9 +167,62 @@ def clear_persona_turns(persona_id: str) -> int:
     with _db_lock:
         assert _db is not None
         cur = _db.execute("DELETE FROM turns WHERE persona_id=?", (pid,))
+        _db.execute("DELETE FROM chat_sessions WHERE persona_id=?", (pid,))
         count = cur.rowcount
         _db.commit()
     return count
+
+
+def create_session(persona_id: str, day_key: Optional[str] = None, title: Optional[str] = None) -> Dict[str, Any]:
+    """Create a fresh daily chat session for a persona."""
+    pid = persona_id.lower().strip()
+    now = time.time()
+    dkey = day_key or datetime.date.today().strftime("%Y-%m-%d")
+    rows = _query("SELECT id FROM chat_sessions WHERE persona_id=? AND day_key=?", (pid, dkey), fetch=True)
+    existing_ids = {r["id"] for r in rows}
+    base_id = f"{pid}:{dkey}"
+    if base_id not in existing_ids:
+        sid = base_id
+        default_title = f"Chat — {datetime.date.fromisoformat(dkey):%a %d %b %Y}"
+    else:
+        idx = 2
+        while f"{base_id}_{idx}" in existing_ids:
+            idx += 1
+        sid = f"{base_id}_{idx}"
+        default_title = f"New Chat #{idx} — {datetime.date.fromisoformat(dkey):%d %b}"
+    final_title = (title or default_title).strip()
+    _query(
+        "INSERT INTO chat_sessions (id, persona_id, day_key, title, created_at, updated_at, summary) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (sid, pid, dkey, final_title, now, now, ""),
+    )
+    return {"id": sid, "persona_id": pid, "day_key": dkey, "title": final_title, "created_at": now, "updated_at": now}
+
+
+def get_or_create_daily_session(persona_id: str, day_key: Optional[str] = None) -> Dict[str, Any]:
+    """Continue today's latest chat session if present, otherwise create a new one for today."""
+    pid = persona_id.lower().strip()
+    dkey = day_key or datetime.date.today().strftime("%Y-%m-%d")
+    rows = _query(
+        "SELECT id, persona_id, day_key, title, created_at, updated_at FROM chat_sessions "
+        "WHERE persona_id=? AND day_key=? ORDER BY updated_at DESC, created_at DESC LIMIT 1",
+        (pid, dkey),
+        fetch=True,
+    )
+    if rows:
+        return dict(rows[0])
+    return create_session(pid, day_key=dkey)
+
+
+def list_sessions(persona_id: str, limit: int = 40) -> List[Dict[str, Any]]:
+    """List daily chat sessions newest-first."""
+    pid = persona_id.lower().strip()
+    rows = _query(
+        "SELECT id, persona_id, day_key, title, created_at, updated_at FROM chat_sessions "
+        "WHERE persona_id=? ORDER BY day_key DESC, updated_at DESC LIMIT ?",
+        (pid, limit),
+        fetch=True,
+    )
+    return [dict(r) for r in rows]
 
 
 # ---------------------------------------------------------------- Facts (Private) ----

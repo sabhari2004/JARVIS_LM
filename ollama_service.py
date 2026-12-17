@@ -150,7 +150,7 @@ def compute_resource_guardrails(snapshot: Optional[Dict[str, Any]] = None) -> Di
             "pressure": "elevated",
             "num_ctx": min(DEFAULT_NUM_CTX, 1024),
             "keep_alive": "5m",
-            "max_predict": 360,
+            "max_predict": 420,
             "allow_gpu_whisper": allow_gpu,
             "whisper_profile": {"model": "base.en", "device": "cuda" if allow_gpu else "cpu", "compute_type": "int8_float16" if allow_gpu else "int8", "cpu_threads": 4},
             "snapshot": snap,
@@ -789,7 +789,20 @@ def decide_action(
                 "fallback": False,
             }
 
-        return {"mode": "chat", "tool": None, "args": {}, "reply": reply, "fallback": not bool(reply)}
+        return {
+            "mode": "chat",
+            "tool": None,
+            "args": {},
+            "reply": "",
+            "fallback": True,
+        } if (
+            not reply
+            or (
+                len(reply) > 35
+                and not re.search(r'[.!?…"\')\]]$|[\u0964\u3002]$', reply)
+            )
+            or re.search(r"\b(?:text-based\s+(?:ai|assistant|conversation)|cannot\s+hear\s+or\s+speak|not\s+capable\s+of\s+hearing)\b", reply, re.I)
+        ) else {"mode": "chat", "tool": None, "args": {}, "reply": reply, "fallback": False}
 
     except requests.exceptions.ConnectionError:
         return {

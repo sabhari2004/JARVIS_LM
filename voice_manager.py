@@ -15,7 +15,6 @@ import threading
 from typing import Dict, Optional, Tuple, Any, List
 
 import persona_manager
-import network_permission
 
 VOICE_SEARCH_DIRS = [
     os.path.expanduser("~/.jarvis/voices"),
@@ -498,95 +497,6 @@ def stop_speech() -> None:
     _terminate_proc(play_proc)
 
 
-def _split_tts_chunks(text: str, max_chars: int = 175) -> List[str]:
-    """Split text on sentence/clause boundaries into chunks <= max_chars for online TTS."""
-    words = (text or "").split()
-    chunks: List[str] = []
-    cur = ""
-    for w in words:
-        cand = f"{cur} {w}".strip() if cur else w
-        if len(cand) <= max_chars:
-            cur = cand
-        else:
-            if cur:
-                chunks.append(cur)
-            cur = w[:max_chars]
-    if cur:
-        chunks.append(cur)
-    return chunks
-
-
-def _synthesize_online_multilingual_tts(
-    text: str,
-    lang_code: str,
-    *,
-    active_gen: int,
-    blocking: bool = True,
-) -> Optional[bool]:
-    """Synthesize native-pronunciation speech in 20+ languages via Google Translate TTS
-    played with mpv (or ffplay), strictly respecting network_permission.is_offline_mode()."""
-    global _current_play_proc
-    if network_permission.is_offline_mode():
-        return None
-    if os.environ.get("JARVIS_ONLINE_MULTILINGUAL_TTS", "1").strip().lower() in ("0", "false", "no", "off"):
-        return None
-    player_bin = shutil.which("mpv")
-    if not player_bin:
-        return None
-    try:
-        import urllib.parse
-        import requests
-    except Exception:
-        return None
-
-    chunks = _split_tts_chunks(text, max_chars=175)
-    if not chunks:
-        return True
-
-    mp3_path = f"/tmp/jarvis_tts_{os.getpid()}.mp3"
-    any_played = False
-    for idx, part in enumerate(chunks):
-        with _speech_lock:
-            if active_gen != _speech_gen:
-                return False
-        try:
-            url = (
-                "https://translate.google.com/translate_tts?"
-                f"ie=UTF-8&client=tw-ob&tl={urllib.parse.quote(lang_code)}&q={urllib.parse.quote(part)}"
-            )
-            resp = requests.get(
-                url,
-                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"},
-                timeout=8,
-            )
-            if resp.status_code != 200 or len(resp.content or b"") < 256:
-                return False if not any_played else True
-            with open(mp3_path, "wb") as mf:
-                mf.write(resp.content)
-        except Exception:
-            return None if not any_played else True
-
-        play_cmd = [player_bin, "--no-video", "--really-quiet", "--no-terminal", mp3_path]
-        with _speech_lock:
-            if active_gen != _speech_gen:
-                return False
-            _current_play_proc = subprocess.Popen(
-                play_cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            play_proc = _current_play_proc
-        any_played = True
-        if blocking or idx < len(chunks) - 1:
-            play_proc.wait()
-            with _speech_lock:
-                if _current_play_proc is play_proc:
-                    _current_play_proc = None
-            if active_gen != _speech_gen:
-                return False
-    return True if any_played else None
-
-
 def _play_wav_with_fallback(
     wav_path: str,
     *,
@@ -600,6 +510,7 @@ def _play_wav_with_fallback(
         for cmd in (["aplay", "-q", wav_path], ["paplay", wav_path], ["pw-play", wav_path])
         if cmd[0] == "aplay" or shutil.which(cmd[0])
     ]
+    attempted: List[str] = []
     for idx, cmd in enumerate(players):
         if idx == 0 and cmd[0] == "aplay" and not shutil.which("aplay"):
             continue
@@ -607,10 +518,11 @@ def _play_wav_with_fallback(
             if active_gen != _speech_gen:
                 return False
             try:
+                attempted.append(cmd[0])
                 _current_play_proc = subprocess.Popen(
                     cmd,
                     stdout=subprocess.DEVNULL if cmd[0] != "aplay" else None,
-                    stderr=subprocess.DEVNULL,
+                    stderr=None,
                 )
             except FileNotFoundError:
                 _current_play_proc = None
@@ -629,6 +541,10 @@ def _play_wav_with_fallback(
         )
         if eff_rc == 0:
             return True
+    if attempted:
+        print(f"[VoiceManager] WAV playback failed with: {', '.join(attempted)}")
+    else:
+        print("[VoiceManager] No supported WAV playback command is installed.")
     return False
 
 
@@ -667,7 +583,7 @@ def _synthesize_piper_to_wav(
                 cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=None,
                 text=True,
             )
             synth_proc = _current_synth_proc
@@ -783,9 +699,8 @@ def synthesize_and_play(
     Synthesize text using the persona's configured (or overridden) voice profile
     and play it. Supports multilingual speech via:
       1) Local Piper neural ONNX voice for the target language
-      2) Native online neural TTS when outbound network is allowed (non-English)
-      3) Local espeak-ng / espeak fallback
-      4) Offline phonetic transliteration onto local Piper as last resort.
+      2) Local espeak-ng / espeak fallback
+      3) Phonetic transliteration onto the configured local Piper voice as a last resort.
     """
     global _current_play_proc
     raw_clean = sanitize_spoken_text(text)
@@ -820,16 +735,6 @@ def synthesize_and_play(
     non_en_lang = detected_lang if (detected_lang and detected_lang != "en") else script_lang
     if non_en_lang:
         onnx, cfg = resolve_multilingual_voice_paths(non_en_lang)
-        if not onnx:
-            # Prefer real native online neural speech over robotic espeak/phonetic English-Piper when online
-            online_res = _synthesize_online_multilingual_tts(
-                raw_clean,
-                non_en_lang,
-                active_gen=active_gen,
-                blocking=blocking,
-            )
-            if online_res is not None:
-                return online_res
         if not onnx and not espeak and script_lang in ("ta", "hi"):
             # Offline fallback when neither native ONNX nor espeak-ng exists: transliterate for Piper
             clean_text = prepare_tts_text(raw_clean)
@@ -932,6 +837,7 @@ class SpeechStreamer:
         self._done = threading.Event()
         self._has_started_output = False
         self.interrupted = False
+        self.error: Optional[str] = None
         self._worker = threading.Thread(target=self._run, daemon=True)
         self._worker.start()
 
@@ -974,8 +880,12 @@ class SpeechStreamer:
                     sentence_silence=self.sentence_silence,
                     lang_code=self.lang_code,
                 )
-                if not ok and was_interrupted(self._gen):
-                    self.interrupted = True
+                if not ok:
+                    if was_interrupted(self._gen):
+                        self.interrupted = True
+                    else:
+                        self.error = f"Speech synthesis or playback failed for voice '{self.voice_id or self.persona_id}'."
+                        print(f"[VoiceManager] {self.error}")
                     break
         finally:
             with _speech_lock:

@@ -73,13 +73,13 @@ DEFAULT_PERSONAS: Dict[str, PersonaConfig] = {
             "You are fluently multilingual: when the user speaks or asks to reply in another language (such as Hindi, Hinglish, Spanish, French, German, Malayalam, Telugu, Kannada, or explicit Tamil), match that language naturally; match Latin-script Tanglish naturally when addressed in Tanglish. "
             "Default to natural English when the prompt is in English (even if the user mentions topics like 'Tamil films' or 'Hindi music'), and only respond in Tamil when the user explicitly requests Tamil (such as 'speak in Tamil' or 'reply in Tamil'). "
             "Use plain text sentences only—never output bold (**), headings, bullet points, or numbered (1. 2.) lists because your replies are read aloud. Cover every part asked completely without trailing off mid-sentence. "
-            "You have persistent private memory; never claim to lack memory."
+            "You have live microphone speech recognition, local neural voice output, live call mode, desktop awareness, and persistent daily memory; never claim to be text-only, unable to hear or speak, or lacking memory."
         ),
         personality_traits=["composed", "friendly", "witty", "expert programmer", "companion"],
-        voice_id="libritts",
+        voice_id="ryan",
         voice_speed=1.0,
         voice_volume=1.0,
-        voice_length_scale=1.02,
+        voice_length_scale=1.05,
         voice_noise_scale=0.667,
         ui_theme="gold",
         ui_template="default",  # Preserves exact existing JARVIS UI
@@ -221,7 +221,11 @@ def load_personas() -> None:
                     baseline = DEFAULT_PERSONAS.get(pid.lower())
                     if baseline:
                         if "sir" in (loaded.system_prompt or "").lower() or (
-                            pid.lower() == "jarvis" and "explicitly requests tamil" not in (loaded.system_prompt or "").lower()
+                            pid.lower() == "jarvis"
+                            and (
+                                "explicitly requests tamil" not in (loaded.system_prompt or "").lower()
+                                or "live microphone speech recognition" not in (loaded.system_prompt or "").lower()
+                            )
                         ):
                             loaded.system_prompt = baseline.system_prompt
                             loaded.personality_traits = list(baseline.personality_traits)

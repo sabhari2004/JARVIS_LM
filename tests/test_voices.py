@@ -34,6 +34,67 @@ class TestVoiceManager(unittest.TestCase):
             self.assertIsNotNone(onnx, f"Voice '{voice_id}' for persona '{pid}' must exist locally.")
             self.assertTrue(os.path.exists(onnx), f"Model file '{onnx}' must exist.")
 
+    def test_jarvis_uses_deep_ryan_voice_by_default(self):
+        import jarvis
+
+        self.assertEqual(persona_manager.DEFAULT_PERSONAS["jarvis"].voice_id, "ryan")
+        self.assertEqual(jarvis.VOICE_ALIASES["jarvis"], "ryan")
+        self.assertEqual(jarvis.VOICE_ALIASES["default"], "ryan")
+        self.assertEqual(jarvis.current_voice(), "ryan")
+
+    def test_respond_surfaces_speech_output_failure(self):
+        import jarvis
+
+        statuses = []
+        with patch("jarvis.voice_manager.synthesize_and_play", return_value=False), \
+             patch("jarvis._record_tts_spoken"), \
+             patch("jarvis.mem_log_action"), \
+             patch("jarvis.ui_message"), \
+             patch("jarvis.ui_status", side_effect=lambda _window, status: statuses.append(status)):
+            jarvis.respond(MagicMock(), "The reply is visible.", "Standby")
+
+        self.assertEqual(statuses[-1], "Voice unavailable (check audio output)")
+
+    def test_typed_chat_pauses_voice_listener_until_reply_finishes(self):
+        import jarvis
+
+        class ImmediateThread:
+            def __init__(self, target, daemon=False):
+                self.target = target
+
+            def start(self):
+                self.target()
+
+        seen_active = []
+        with patch.object(jarvis, "WINDOW", MagicMock()), \
+             patch("jarvis.threading.Thread", ImmediateThread), \
+             patch("jarvis.voice_manager.stop_speech"), \
+             patch("jarvis.ui_status"), \
+             patch(
+                 "jarvis.process_command",
+                 side_effect=lambda *_args, **_kwargs: seen_active.append(jarvis._CHAT_TURN_ACTIVE.is_set()),
+             ):
+            jarvis.Api().submit_text("Hello, Jarvis")
+
+        self.assertEqual(seen_active, [True])
+        self.assertFalse(jarvis._CHAT_TURN_ACTIVE.is_set())
+
+        class UnreadableMic:
+            def get_read_available(self):
+                raise AssertionError("The barge-in watcher must not read during a typed chat turn.")
+
+        jarvis._begin_chat_turn()
+        try:
+            with patch("jarvis.voice_manager.is_speaking", return_value=True), \
+                 patch("jarvis.voice_manager.stop_speech") as stop_tts:
+                stop_event, watcher, result = jarvis._start_barge_in_watcher(UnreadableMic(), 150.0)
+                watcher.join(timeout=1.0)
+            self.assertFalse(watcher.is_alive())
+            stop_tts.assert_not_called()
+            self.assertIsNone(result["frames"])
+        finally:
+            jarvis._end_chat_turn()
+
     def test_offline_synthesis_to_wav(self):
         """Verify speech synthesis creates a valid WAV file offline."""
         test_wav = "/tmp/test_persona_synth.wav"
@@ -106,6 +167,17 @@ class TestVoiceManager(unittest.TestCase):
         voice_manager.stop_speech()
         fake_play.terminate.assert_called_once()
         self.assertFalse(voice_manager.is_speaking())
+
+    def test_speech_streamer_reports_playback_failure(self):
+        """A failed voice backend must be visible instead of silently consuming streamed speech."""
+        with patch("voice_manager.synthesize_and_play", return_value=False):
+            streamer = voice_manager.SpeechStreamer(persona_id="jarvis", voice_id="ryan")
+            streamer.feed("Audio check.")
+            streamer.flush()
+            self.assertTrue(streamer.wait(timeout=3.0))
+
+        self.assertFalse(streamer.interrupted)
+        self.assertIn("failed", (streamer.error or "").lower())
 
     def test_tamil_piper_voice_preferred_over_espeak_and_flag_suppresses(self):
         import tempfile
@@ -734,8 +806,9 @@ class TestAudioCaptureAndWhisperConfig(unittest.TestCase):
     def test_screenshot_fixes_model_awareness_cli_terminal_typing_and_hud(self):
         import jarvis
 
-        # 1) HUD CSS ensures #log never overlaps #caption and includes PERSONA/MODEL badges
-        self.assertIn("bottom: 168px", jarvis.HTML_GUI)
+        # 1) HUD CSS ensures #log-drawer never overlaps #bottom-dock and includes PERSONA/MODEL badges
+        self.assertIn("bottom: 138px", jarvis.HTML_GUI)
+        self.assertIn("#bottom-dock", jarvis.HTML_GUI)
         self.assertIn('id="b-persona"', jarvis.HTML_GUI)
         self.assertIn('id="b-model"', jarvis.HTML_GUI)
 
@@ -946,9 +1019,9 @@ class TestAudioCaptureAndWhisperConfig(unittest.TestCase):
     def test_screenshot2_caption_layout_clean_search_summary_and_followup_recall(self):
         import jarvis
 
-        # 1) Caption box fits 3 lines cleanly above input bar without horizontal slicing
-        self.assertIn("bottom: 148px", jarvis.HTML_GUI)
-        self.assertIn("bottom: 168px", jarvis.HTML_GUI)
+        # 1) Caption box sits in flex #bottom-dock above #inputbar without slicing
+        self.assertIn("#bottom-dock", jarvis.HTML_GUI)
+        self.assertIn("bottom: 138px", jarvis.HTML_GUI)
         self.assertIn("max-height: 70px", jarvis.HTML_GUI)
         self.assertIn("-webkit-line-clamp: 3", jarvis.HTML_GUI)
 
@@ -972,6 +1045,7 @@ class TestAudioCaptureAndWhisperConfig(unittest.TestCase):
                  patch("jarvis.open_url_browser", return_value=True) as open_mock, \
                  patch("jarvis.tool_registry.execute_tool", return_value=fake_results) as exec_mock, \
                  patch("jarvis.mem_add_turn"), \
+                 patch("jarvis.ollama_service.summarize_tool_result", return_value="A summary that omits all result titles."), \
                  patch("jarvis.respond") as resp_mock:
                 jarvis._process_command(
                     "can you search the popular anime in browser and list it and also i want some info",
@@ -1000,6 +1074,7 @@ class TestAudioCaptureAndWhisperConfig(unittest.TestCase):
                 with patch("jarvis.access_level", return_value="FULL"), \
                      patch("jarvis.tool_registry.execute_tool", return_value=fake_results) as follow_exec, \
                      patch("jarvis.mem_add_turn"), \
+                     patch("jarvis.ollama_service.summarize_tool_result", return_value="A summary that omits all result titles."), \
                      patch("jarvis.respond") as follow_resp:
                     jarvis._process_command(follow, fake_win, source="chat")
                 follow_exec.assert_called_once_with(

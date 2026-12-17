@@ -359,7 +359,7 @@ class TestOpenUltronUpgrades(unittest.TestCase):
                 return MagicMock(returncode=0)
 
             with patch("voice_manager.find_piper_binary", return_value="/usr/bin/piper"), \
-                 patch("voice_manager.shutil.which", return_value=None), \
+                 patch("voice_manager.shutil.which", side_effect=lambda n: "/usr/bin/aplay" if n == "aplay" else None), \
                  patch("voice_manager.resolve_multilingual_voice_paths", return_value=(None, None)), \
                  patch("voice_manager.resolve_voice_paths", return_value=("/tmp/en_US-libritts_r-medium.onnx", None)), \
                  patch("voice_manager.subprocess.Popen", side_effect=_fake_popen) as popen_mock:
@@ -538,7 +538,7 @@ class TestOpenUltronUpgrades(unittest.TestCase):
             jarvis._process_command("change voice to joe", fake_win, source="chat")
             jarvis._process_command("change voice to default", fake_win, source="chat")
         theme_mock2.assert_not_called()
-        self.assertEqual([c[0][0] for c in voice_mock2.call_args_list], ["joe", "libritts"])
+        self.assertEqual([c[0][0] for c in voice_mock2.call_args_list], ["joe", "ryan"])
 
     def test_quiet_laptop_voice_pickup_recognize_voice_regex_and_empty_http_guard(self):
         import numpy as np
@@ -836,20 +836,41 @@ class TestOpenUltronUpgrades(unittest.TestCase):
         self.assertEqual(voice_manager.detect_spoken_language("Bonjour, comment allez-vous?"), "fr")
         self.assertIsNone(voice_manager.detect_spoken_language("Tell me about Tamil films"))
 
-        # 2) Online neural multilingual TTS used when unlocked (ACCESS: FULL) & mpv plays native speech;
-        #    falls back cleanly when offline lock is active
-        fake_http = MagicMock(status_code=200, content=b"ID3" + b"\x00" * 512)
-        with patch.dict(os.environ, {"JARVIS_TAMIL_SPEECH": "1"}), \
-             patch("voice_manager.network_permission.is_offline_mode", return_value=False), \
-             patch("voice_manager.resolve_multilingual_voice_paths", return_value=(None, None)), \
-             patch("voice_manager.shutil.which", side_effect=lambda n: "/usr/bin/mpv" if n == "mpv" else None), \
-             patch("requests.get", return_value=fake_http) as req_mock, \
-             patch("voice_manager.subprocess.Popen", return_value=MagicMock(returncode=0)) as popen_mock:
-            ok_online = voice_manager.synthesize_and_play("வணக்கம் நண்பா", persona_id="jarvis", blocking=True)
-        self.assertTrue(ok_online)
-        req_mock.assert_called_once()
-        self.assertIn("tl=ta", req_mock.call_args[0][0])
-        self.assertEqual(popen_mock.call_args[0][0][0], "/usr/bin/mpv")
+        # 2) Multilingual TTS stays local and uses Piper when no native language model is installed.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wav_out = os.path.join(tmpdir, "ta.wav")
+
+            def _fake_local_popen(cmd, **_kwargs):
+                proc = MagicMock(returncode=0)
+                if cmd[0] == "/usr/bin/piper":
+                    def _write_wav(*_args, **_inner_kwargs):
+                        with open(wav_out, "wb") as wf:
+                            wf.write(b"RIFF" + b"\x00" * 100)
+                    proc.communicate.side_effect = _write_wav
+                else:
+                    proc.wait.return_value = 0
+                return proc
+
+            with patch.dict(os.environ, {"JARVIS_TAMIL_SPEECH": "1"}), \
+                 patch("voice_manager.find_piper_binary", return_value="/usr/bin/piper"), \
+                 patch("voice_manager.resolve_multilingual_voice_paths", return_value=(None, None)), \
+                 patch("voice_manager.resolve_voice_paths", return_value=("/tmp/en_US-ryan-low.onnx", None)), \
+                 patch("voice_manager.shutil.which", side_effect=lambda n: "/usr/bin/aplay" if n == "aplay" else None), \
+                 patch("voice_manager.subprocess.Popen", side_effect=_fake_local_popen) as popen_mock, \
+                 patch("requests.get") as network_get:
+                ok_local = voice_manager.synthesize_and_play(
+                    "வணக்கம் நண்பா", persona_id="jarvis", wav_path=wav_out, blocking=True
+                )
+            self.assertTrue(ok_local)
+            self.assertEqual(popen_mock.call_args_list[0][0][0][0], "/usr/bin/piper")
+            network_get.assert_not_called()
+
+        # Switching to an uninstalled voice must not initiate a network download.
+        with patch("jarvis.voice_available", return_value=False), \
+             patch("jarvis._download_voice") as download_mock, \
+             patch("jarvis.respond"):
+            self.assertTrue(jarvis.handle_voice_command(MagicMock(), "change voice to joe", "change voice to joe"))
+        download_mock.assert_not_called()
 
         # Playback fallback: if aplay returns 1, paplay is invoked automatically
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -860,7 +881,10 @@ class TestOpenUltronUpgrades(unittest.TestCase):
             aplay_proc.wait.return_value = 1
             paplay_proc = MagicMock()
             paplay_proc.wait.return_value = 0
-            with patch("voice_manager.shutil.which", side_effect=lambda n: "/usr/bin/paplay" if n == "paplay" else None), \
+            with patch(
+                "voice_manager.shutil.which",
+                side_effect=lambda n: f"/usr/bin/{n}" if n in ("aplay", "paplay") else None,
+            ), \
                  patch("voice_manager.subprocess.Popen", side_effect=[aplay_proc, paplay_proc]) as fb_popen:
                 ok_fb = voice_manager._play_wav_with_fallback(wav_p, active_gen=voice_manager.current_speech_generation(), blocking=True)
         self.assertTrue(ok_fb)
@@ -1031,6 +1055,106 @@ class TestOpenUltronUpgrades(unittest.TestCase):
             self.assertTrue(ghw.start())
             ghw.stop()
             self.assertFalse(ghw._thread.is_alive())
+
+    def test_stt_p995_clip_low_conf_en_retry_voice_command_intent_and_ui_guards(self):
+        from collections import deque
+        import numpy as np
+        import jarvis
+
+        # 1) normalize_audio_for_stt strips +0.30 DC offset, ignores 1ms 1.50 switch-click spike via p99.5,
+        #    boosts quiet 0.04 speech, and always clips to [-1.0, 1.0].
+        t = np.arange(8000, dtype=np.float32) / 16000.0
+        sig = 0.30 + 0.05 * np.sin(2 * np.pi * 500.0 * t)
+        sig[10:14] = 1.50
+        norm = jarvis.normalize_audio_for_stt(sig)
+        self.assertLessEqual(float(np.max(np.abs(norm))), 1.0)
+        self.assertGreater(float(np.sqrt(np.mean(norm[800:] ** 2))), 0.10)
+
+        # 2) Low-confidence non-English auto-detect (e.g. ta 0.65) retries with language='en'
+        #    and strips phantom non-Latin tail segments after English speech.
+        class _Info:
+            def __init__(self, lang, prob):
+                self.language = lang
+                self.language_probability = prob
+
+        calls = []
+        def _fake_transcribe(_audio, **kw):
+            calls.append(kw.get("language"))
+            if kw.get("language") is None:
+                return [
+                    MagicMock(text=" My testing 123.", no_speech_prob=0.1, avg_logprob=-0.4),
+                    MagicMock(text=" எல்லாதியும்", no_speech_prob=0.2, avg_logprob=-0.5),
+                ], _Info("ta", 0.65)
+            return [MagicMock(text=" My testing 123, hello my testing.", no_speech_prob=0.1, avg_logprob=-0.4)], _Info("en", 1.0)
+
+        fake_whisper = MagicMock()
+        fake_whisper.transcribe.side_effect = _fake_transcribe
+        with patch.dict(jarvis._runtime_stt_language, {"lang": None}):
+            txt = jarvis.transcribe_audio(fake_whisper, np.zeros(3200, dtype=np.float32), beam_size=2)
+        self.assertEqual(calls, [None, "en"])
+        self.assertEqual(txt, "My testing 123, hello my testing.")
+
+        # High-confidence genuine Tamil (prob=0.93) stays Tamil without English retry
+        calls.clear()
+        def _fake_ta_real(_audio, **kw):
+            calls.append(kw.get("language"))
+            return [MagicMock(text="வணக்கம் நண்பா", no_speech_prob=0.05, avg_logprob=-0.25)], _Info("ta", 0.93)
+        fake_whisper.transcribe.side_effect = _fake_ta_real
+        with patch.dict(jarvis._runtime_stt_language, {"lang": None}):
+            ta_txt = jarvis.transcribe_audio(fake_whisper, np.zeros(3200, dtype=np.float32), beam_size=2)
+        self.assertEqual(calls, [None])
+        self.assertEqual(ta_txt, "வணக்கம் நண்பா")
+
+        # Partial prompt echo dropped; valid short phrase kept
+        self.assertEqual(jarvis._strip_hallucination("Voice commands for Jarvis: end conversation, stop listening"), "")
+        self.assertEqual(jarvis._strip_hallucination("end conversation"), "end conversation")
+
+        # 3) handle_voice_command does not hijack conversational/diagnostic mentions of voice/sound/talk
+        fake_win = MagicMock()
+        with patch("jarvis.respond") as resp_mock, patch("jarvis.set_voice") as sv_mock:
+            for q in (
+                "why is your voice not working properly",
+                "turn the sound up",
+                "can we talk about Python",
+                "your voice sounds weird",
+            ):
+                self.assertFalse(jarvis.handle_voice_command(fake_win, jarvis.normalize(q), q), q)
+            sv_mock.assert_not_called()
+            resp_mock.assert_not_called()
+
+            # Explicit voice switches & list still succeed
+            sv_mock.return_value = (True, "Voice changed to Ryan.")
+            self.assertTrue(jarvis.handle_voice_command(fake_win, "change voice to ryan", "change voice to ryan"))
+            sv_mock.assert_called_once_with("ryan", download_if_missing=False, window=fake_win)
+
+        # 4) UI JS helpers guard missing functions across persona HTML templates
+        jarvis.ui_status(fake_win, "Standby")
+        jarvis.ui_message(fake_win, "jarvis", "Ready")
+        jarvis.ui_stream(fake_win, "Hi")
+        jarvis.ui_stream_end(fake_win)
+        for call in fake_win.evaluate_js.call_args_list:
+            self.assertIn("typeof ", call[0][0])
+
+        # 5) record_audio accepts a deque initial_frames without slice TypeError
+        quiet = (np.zeros(jarvis.CHUNK, dtype=np.int16)).tobytes()
+        speech = (np.ones(jarvis.CHUNK, dtype=np.int16) * 900).tobytes()
+        class _SeqMic:
+            def __init__(self, seq):
+                self._it = iter(seq)
+            def get_read_available(self):
+                return 0
+            def read(self, _n, exception_on_overflow=False):
+                return next(self._it)
+
+        arr = jarvis.record_audio(
+            _SeqMic([speech] * 2 + [quiet] * 10),
+            max_seconds=3,
+            silence_seconds=0.3,
+            start_timeout=2.0,
+            return_array=True,
+            initial_frames=deque([speech] * 4, maxlen=5),
+        )
+        self.assertIsNotNone(arr)
 
 
 if __name__ == "__main__":
